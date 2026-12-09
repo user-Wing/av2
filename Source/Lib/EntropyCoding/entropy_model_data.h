@@ -141,7 +141,9 @@
 #define SVT_AV2_MODEL_VIDEO_DELTA_Q_ROWS 1u
 #define SVT_AV2_MODEL_MV_QUARTER_BIT8 1024u
 #define SVT_AV2_MODEL_MV_QUARTER_BIT8_ROWS 1u
-#define SVT_AV2_MODEL_COUNT 1025u
+#define SVT_AV2_MODEL_SKIP_MODE 1025u
+#define SVT_AV2_MODEL_SKIP_MODE_ROWS 3u
+#define SVT_AV2_MODEL_COUNT 1028u
 extern const uint8_t svt_av2_model_nsyms[SVT_AV2_MODEL_COUNT];
 extern const uint16_t svt_av2_model_defaults[4][SVT_AV2_MODEL_COUNT][12];
 #endif

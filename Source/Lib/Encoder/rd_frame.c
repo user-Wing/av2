@@ -609,7 +609,8 @@ static int legal_mode(const RdWork* work, uint32_t leaf, uint32_t mode) {
         !(work->config->angle_search && w >= 8u && h >= 8u &&
           ((w <= 4u * h && h <= 4u * w) ||
            (w == 8u && h == 64u) || (w == 64u && h == 8u)))) return 0;
-    if (mode >= 14u) return mode <= 61u && work->config->angle_search && work->config->frame_header.m5_intra_modes >= 3u;
+    if (mode >= 14u) return mode <= 61u && ((work->config->angle_search &&
+        work->config->frame_header.m5_intra_modes >= 3u) || work->config->frame_header.inter_intra_search == 2u);
     if (mode >= 8u) return mode <= 13u && (work->config->frame_header.inter_intra_search || work->config->frame_header.m5_intra_modes >= 3u);
     if (mode >= 4u) return mode <= 7u && (work->config->frame_header.inter_intra_search || work->config->frame_header.m5_intra_modes >= 2u);
     if (!work->config->frame_header.m5_intra_modes) return 0;
@@ -665,6 +666,7 @@ static int rd_motion_predict(const RdWork* work, uint32_t leaf, uint32_t rank,
         const SvtAv2TileBlockMode* mode = &work->modes[i];
         cells[i] = (SvtAv2MotionCell){mode->mv_x, mode->mv_y, 1u,
             mode->is_inter ? (uint8_t)(1u + mode->reference_rank) : 0u, 0u, 0u,
+            0u /* skip_mode: speculative prefixes are never skip blocks */,
             mode->reference_rank == 2u ? mode->second_x : 0, mode->reference_rank == 2u ? mode->second_y : 0};
     }
     const SvtAv2MotionPrefix prefix = {work->leaves, cells, leaf};
@@ -1934,6 +1936,7 @@ static SvtAv2Error append_winner(RdWork* work) {
         output->blocks[output->block_count + i] = entry;
     }
     memcpy(output->modes + output->mode_count, work->modes, work->leaf_count * sizeof(*work->modes));
+
     memcpy(output->qcoeff + output->coeff_count, work->coeffs, work->coeff_count * sizeof(*work->coeffs));
     output->block_count += block_count; output->mode_count += work->leaf_count;
     output->coeff_count += work->coeff_count;
@@ -5280,7 +5283,8 @@ static SvtAv2Error refine_video_intra(RdWork* work, size_t sb, uint16_t decision
     SvtAv2Error error = replay_sb_choice(work,sb,decision,&trial);
     if (error) return error;
     for (unsigned i=0; i<work->leaf_count; ++i) {
-        if (original[i] == 3u) continue;
+        if (original[i] == 3u && (work->config->frame_header.inter_intra_search < 2u ||
+            (i < INTER_FINE_MAX_LEAVES && (work->inter_skip_mask & (1u << i))))) continue;
         SvtAv2BlockView blocks[3];
         error = plane_blocks(work,i,blocks);
         if (error) return error;
@@ -5288,19 +5292,49 @@ static SvtAv2Error refine_video_intra(RdWork* work, size_t sb, uint16_t decision
         error = predict(work,i,original[i],blocks,cost,1);
         if (error) return error;
         uint64_t lowest = cost[0];
-        for (unsigned mode=4; mode<=13; ++mode) {
-            if (!legal_mode(work,i,mode)) continue;
+        for (unsigned mode=original[i] == 3u ? 0u : 4u; mode<=13; ++mode) {
+            if (mode == 3u || !legal_mode(work,i,mode)) continue;
             error = predict(work,i,mode,blocks,cost,1);
             if (error) return error;
             if (cost[0] < lowest) { lowest = cost[0]; work->best_ids[i] = (uint8_t)mode; }
         }
-        changed |= work->best_ids[i] != original[i];
+        /* Reuse the still predictor's six angle deltas around the best
+         * base direction before the full causal reconstruction and rate test. */
+        const unsigned base = work->best_ids[i];
+        if (work->config->frame_header.inter_intra_search == 2u && legal_mode(work,i,14u) &&
+            svt_av2_intra_mode_angle(base)) {
+            const unsigned first = 14u + 6u*((svt_av2_intra_mode_joint(base)-5u)/7u);
+            for (unsigned mode=first; mode<first+6u; ++mode) {
+                error = predict(work,i,mode,blocks,cost,1);
+                if (error) return error;
+                if (cost[0] < lowest) { lowest = cost[0]; work->best_ids[i] = (uint8_t)mode; }
+            }
+        }
+        changed += work->best_ids[i] != original[i];
     }
     if (!changed) return SVT_AV2_ERROR_NONE;
     error = replay_sb_choice(work,sb,decision,&trial);
     if (error) return error;
-    if (trial.cost < best->cost) *best = trial;
-    else memcpy(work->best_ids,original,work->leaf_count);
+    if (trial.cost < best->cost) {
+        *best = trial;
+    } else if (changed > 1 && work->source->visible_height >= 2160u &&
+               work->config->frame_header.inter_intra_search == 2u) {
+        /* An expensive intra leaf can mask an improvement elsewhere in the
+         * group. Price each proposed change against the accepted prefix. */
+        uint8_t proposed[RD_MAX_LEAVES];
+        memcpy(proposed, work->best_ids, work->leaf_count);
+        memcpy(work->best_ids, original, work->leaf_count);
+        for (unsigned i = 0; i < work->leaf_count; ++i) {
+            if (proposed[i] == original[i]) continue;
+            work->best_ids[i] = proposed[i];
+            error = replay_sb_choice(work, sb, decision, &trial);
+            if (error) return error;
+            if (trial.cost < best->cost) *best = trial;
+            else work->best_ids[i] = original[i];
+        }
+    } else {
+        memcpy(work->best_ids, original, work->leaf_count);
+    }
     return SVT_AV2_ERROR_NONE;
 }
 
@@ -6653,7 +6687,8 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
             else work->new_compound_mask = work->near_compound_mask = work->compound_mask = 0;
         }
     }
-    if (work->config->frame_header.inter_intra_search && !partial) {
+    if (work->config->frame_header.inter_intra_search &&
+        (!partial || work->config->frame_header.inter_intra_search == 2u)) {
         error = refine_video_intra(work,sb,best_decision,&tool_best);
         if (error) return error;
     }
@@ -6700,7 +6735,7 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
         best_cost = tool_best.cost; best_d = tool_best.distortion; best_r = tool_best.rate; best_hash = tool_best.hash;
     }
 #if SVT_AV2_EXPERIMENTAL_VIDEO_CFL
-    if (work->config->video_cfl_search && !partial) {
+    if (work->config->video_cfl_search && (!partial || work->config->frame_header.inter_intra_search == 2u)) {
         error = refine_video_cfl(work,sb,best_decision,&tool_best,&rate);
         if (error!=SVT_AV2_ERROR_NONE) {region_copy(work,1);return error;}
         best_cost=tool_best.cost;best_d=tool_best.distortion;best_r=tool_best.rate;
@@ -7038,8 +7073,9 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
         if (output->decision_capacity < count) error = SVT_AV2_ERROR_INVALID_PARAMETER;
         else { output->decision_count = count; memset(output->decisions, 0, count * sizeof(*output->decisions)); }
     }
-    if (error == SVT_AV2_ERROR_NONE && svt_av2_tile_rate_create(header, &work->rate) != 0)
+    if (error == SVT_AV2_ERROR_NONE && svt_av2_tile_rate_create(header, &work->rate) != 0) {
         error = SVT_AV2_ERROR_INVALID_STATE;
+    }
     if (error == SVT_AV2_ERROR_NONE && header->enable_intra_edge_filter) {
         work->smooth_grid = (uint8_t*)calloc((size_t)(source->visible_width / 4u) *
             (source->visible_height / 4u), sizeof(*work->smooth_grid));

@@ -68,7 +68,7 @@ typedef enum SvtAv2BitDepth {
 /* Prediction structure; M4 adds synchronous single-reference low-delay P.
  * ALL_INTRA remains the default so existing encoded streams are unchanged. */
 /* The lookahead profiles begin an independently decodable sequence at this
- * display interval. Their coded-order submissions cannot cross the boundary. */
+ * default display interval. Adaptive pyramids may override it with PARAM_KEYINT. */
 #define SVT_AV2_LOOKAHEAD_KEY_INTERVAL 240u
 
 typedef enum SvtAv2PredictionStructure {
@@ -265,6 +265,7 @@ typedef enum SvtAv2Parameter {
     /* Percent of the selected AVM RD lambda, 0=default or 50..250. */
     SVT_AV2_PARAM_RD_LAMBDA_SCALE,
     SVT_AV2_PARAM_TILE_COLUMNS, /* Still-picture fast RD: 1, 2, 4 or 8 uniform columns. */
+    SVT_AV2_PARAM_KEYINT, /* uint32_t, 1..65535 display frames, for adaptive pyramids. */
     SVT_AV2_PARAM_COUNT
 } SvtAv2Parameter;
 
@@ -299,6 +300,9 @@ SVT_AV2_API SvtAv2Error svt_av2_enc_send_picture_at_qp(SvtAv2Handle handle,
  * 64x64 superblock, in raster order. 256 uses the frame's ordinary lambda. */
 SVT_AV2_API SvtAv2Error svt_av2_enc_send_picture_weighted(SvtAv2Handle handle,
     const SvtAv2Picture* picture, int32_t qp, const uint16_t* weights, size_t count);
+/* Start a closed GOP at the next picture of a drained pyramid. Input and
+ * packet PTS remain absolute. An unfinished hidden group cannot be cut. */
+SVT_AV2_API SvtAv2Error svt_av2_enc_request_keyframe(SvtAv2Handle handle);
 SVT_AV2_API SvtAv2Error svt_av2_enc_get_packet(SvtAv2Handle handle, void* packet, int32_t* has_packet);
 
 /* Delivers the coded packet for the frame handed to send_picture().

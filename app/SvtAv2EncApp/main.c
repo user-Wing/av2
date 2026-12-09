@@ -42,6 +42,7 @@ typedef struct AppOptions {
     const char* output_path;
     const char* recon_path; /* NULL = do not export the reconstruction */
     int32_t     qp;
+    int32_t     keyint, scd;
     int32_t     video_key_qp;
     int32_t     video_anchor_qp;
     int32_t     preset;
@@ -85,6 +86,8 @@ static void app_options_set_defaults(AppOptions* options) {
     options->preset = SVT_AV2_PRESET_SLOW;
     options->threads = 1;
     options->tile_columns = 1;
+    options->keyint = SVT_AV2_LOOKAHEAD_KEY_INTERVAL;
+    options->scd = -1;
     options->frames = -1;
     options->deterministic = 1;
     options->inter_ref_period = 1u;
@@ -145,6 +148,8 @@ static void print_usage(const char* program) {
            "  --dual-ref-cadence <fixed|adaptive>  Long-slot refresh timing (default: fixed)\n"
            "                        adaptive requires --dual-ref-policy block and --dual-ref-period 4\n"
            "  --qp <1..255>         CQP (10-bit actual qindex=QP+48) (default: 100)\n"
+           "  --keyint <1..65535>   Maximum display interval for pyramid16/window (default: 240)\n"
+           "  --scd <0|1>           Disable or enable color cuts with pyramid lookahead\n"
            "  --key-qp <1..255>     Override the first KEY QP in low-delay P only (default: inherit --qp)\n"
            "  --anchor-qp <1..255>  Override QP on P frames refreshing the long slot (requires dual ref)\n"
            "  --preset <0|4|8|12>   Speed preset placeholder (default: 4)\n"
@@ -494,6 +499,19 @@ static int app_parse_args(int argc, char** argv, AppOptions* options) {
             ++i;
             continue;
         }
+        if (!strcmp(arg, "--keyint") || !strcmp(arg, "--scd")) {
+            const int scd = !strcmp(arg, "--scd");
+            int32_t number;
+            if (!has_next || parse_int32(value,&number) || number < (scd ? 0 : 1) ||
+                number > (scd ? 1 : 65535)) {
+                fprintf(stderr,"error: invalid %s\n",arg);
+                return -1;
+            }
+            if (scd) options->scd = number;
+            else options->keyint = number;
+            ++i;
+            continue;
+        }
         if (strcmp(arg, "--key-qp") == 0 || strcmp(arg, "--anchor-qp") == 0) {
             int32_t* qp = strcmp(arg, "--key-qp") == 0 ? &options->video_key_qp : &options->video_anchor_qp;
             if (!has_next || parse_int32(value, qp) != 0 || *qp < 1 || *qp > 255) {
@@ -752,6 +770,39 @@ static unsigned app_drawing_sad(const uint8_t* a, const uint8_t* b,
     return sad;
 }
 
+/* The adaptive pyramid accepts planar 4:2:0. Region means suppress
+ * local moving outlines while preserving a sustained change of palette. */
+static int app_scene_change(const uint8_t* a, const uint8_t* b,
+        unsigned width, unsigned height, unsigned depth, int color) {
+    const int luma_jump = app_drawing_sad(a,b,width,height,depth) > 32u*576u;
+    if (!color) return luma_jump;
+    const size_t samples = (size_t)width*height;
+    const unsigned step = depth > 8u ? 2u : 1u;
+    unsigned votes = 0;
+    for (unsigned ry=0; ry<3u; ++ry) for (unsigned rx=0; rx<4u; ++rx) {
+        int du=0, dv=0, histogram[16]={0};
+        for (unsigned y=0; y<6u; ++y) for (unsigned x=0; x<8u; ++x) {
+            if (luma_jump) {
+                const size_t y_pos = (size_t)((2u*(ry*6u+y)+1u)*height/36u)*width +
+                    (2u*(rx*8u+x)+1u)*width/64u;
+                ++histogram[(app_luma8(a,y_pos,depth)>>4u)&15u];
+                --histogram[(app_luma8(b,y_pos,depth)>>4u)&15u];
+            }
+            const unsigned row=(2u*(ry*6u+y)+1u)*(height/2u)/36u;
+            const unsigned col=(2u*(rx*8u+x)+1u)*(width/2u)/64u;
+            const size_t pos=(size_t)row*(width/2u)+col;
+            du+=(int)app_luma8(a+samples*step,pos,depth)-(int)app_luma8(b+samples*step,pos,depth);
+            dv+=(int)app_luma8(a+samples*step,pos+samples/4u,depth)-(int)app_luma8(b+samples*step,pos+samples/4u,depth);
+        }
+        unsigned moved = 0;
+        if (luma_jump)
+            for (unsigned bin=0; bin<16u; ++bin) moved += (unsigned)abs(histogram[bin]);
+        /* 48 samples per region. Count both exits and entries in the histogram. */
+        if ((moved>32u || abs(du)+abs(dv)>32*48) && ++votes>=6u) return 1;
+    }
+    return 0;
+}
+
 /* A small new stroke can be invisible in a whole-frame average.
  * Screen 8x8 cells on all planes before treating the drawing as a hold. */
 static int app_same_local_drawing(const uint8_t* a, const uint8_t* b,
@@ -821,16 +872,16 @@ static double app_direct_displays(const uint8_t* frames, size_t bytes, unsigned 
 /* Propagate future reconstruction value through each 32x32 region of the
  * actual coding tree. A moving region credits its matched parent region. */
 static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t bytes,
-        unsigned count, const unsigned order[32], int key, int w, int h, unsigned depth,
-        int qp, int out[32], uint16_t* weights, int root_policy, int reuse_qp) {
+        unsigned count, unsigned buffered, const unsigned order[], int key, int w, int h, unsigned depth,
+        int qp, int out[], uint16_t* weights, int root_policy, int reuse_qp) {
     const unsigned cols = ((unsigned)w+31u)/32u, rows = ((unsigned)h+31u)/32u;
     const size_t cells = (size_t)cols*rows;
-    float* credit = calloc(cells*(count+1u),sizeof(*credit));
+    float* credit = calloc(cells*(buffered+1u),sizeof(*credit));
     const unsigned sb_cols=(cols+1u)/2u;
     const size_t superblocks=(size_t)sb_cols*((rows+1u)/2u);
     double* local=weights ? calloc(2u*superblocks,sizeof(*local)) : NULL;
     if (!credit || (weights && !local)) { free(local); free(credit); return -1; }
-    unsigned left[32]={0}, right[32]={0};
+    unsigned left[33]={0}, right[33]={0};
     for (unsigned start=(unsigned)key; start<count;) {
         const unsigned span = order[start]+1u-start;
         for (unsigned k=0;k<span;++k) {
@@ -840,8 +891,11 @@ static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t 
         }
         start += span;
     }
-    for (unsigned k=count;k--;) {
-        const unsigned pos=order[k]+1u, parent[2]={left[k],right[k]};
+    for (unsigned k=buffered;k--;) {
+        /* Model the lookahead extension as consecutive forward predictions.
+         * Only their propagated credit enters this group's QP decisions. */
+        const unsigned pos=k<count ? order[k]+1u : k+1u;
+        const unsigned parent[2]={k<count ? left[k] : k, k<count ? right[k] : k};
         const uint8_t* src=frames+(pos-1u)*bytes;
         double incoming=0, own=0;
         if (local) memset(local,0,2u*superblocks*sizeof(*local));
@@ -898,6 +952,7 @@ static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t 
         }
         /* The AV2 quantizer step doubles every 24 indices. Scale it by
          * the inverse square root of the estimated reconstruction value. */
+        if (k>=count) continue;
         const int is_key = key && !k;
         const int root = root_policy && (is_key || (parent[0]==parent[1] && pos-parent[0]>=4u));
         double importance = incoming/own;
@@ -1109,6 +1164,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (options.scd == 1) {
+        const char* motion = getenv("SVT_AV2_MOTION_Q");
+        const char* tpl = getenv("SVT_AV2_TEMPORAL_ALLOC");
+        if (!motion || (strcmp(motion,"pyramid16") && strcmp(motion,"pyramid-window")) ||
+            !tpl || strcmp(tpl,"lookahead")) {
+            fprintf(stderr,"error: --scd 1 requires a pyramid lookahead profile\n");
+            return 2;
+        }
+    }
     SvtAv2Y4mInfo y4m;
     SvtAv2Error   err = svt_av2_y4m_read_header_from_path(options.input_path, &y4m);
     if (err != SVT_AV2_ERROR_NONE) {
@@ -1230,6 +1294,9 @@ int main(int argc, char** argv) {
         err = svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_SKIP_SEARCH, &options.inter_skip_search);
     if (err == SVT_AV2_ERROR_NONE && options.inter_ref_period != 1u)
         err = svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_REF_PERIOD, &options.inter_ref_period);
+    const uint32_t keyint = (uint32_t)options.keyint;
+    if (err == SVT_AV2_ERROR_NONE)
+        err = svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_KEYINT, &keyint);
     if (err == SVT_AV2_ERROR_NONE && options.video_key_qp)
         err = svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_VIDEO_KEY_QP, &options.video_key_qp);
     if (err == SVT_AV2_ERROR_NONE && options.inter_fine)
@@ -1388,11 +1455,19 @@ int main(int argc, char** argv) {
     }
     const int reuse_qp = max_group!=16u || !dependency_mode ? 0 :
         !strcmp(dependency_mode,"local-reuse") ? 2 : !strcmp(dependency_mode,"reuse-drawing");
-    const int spatial_tpl = reuse_qp || root_policy || (max_group == 16u && dependency_mode && !strcmp(dependency_mode,"spatial"));
+    const unsigned tpl_extension = max_group >= 16u && dependency_mode && !strcmp(dependency_mode,"lookahead") ? 8u : 0u;
+    const int spatial_tpl = tpl_extension || reuse_qp || root_policy || (max_group == 16u && dependency_mode && !strcmp(dependency_mode,"spatial"));
     const int tpl = spatial_tpl || (max_group == 16u && dependency_mode && !strcmp(dependency_mode,"regions"));
-    const unsigned capacity = max_group+(unsigned)tpl;
+    /* Keep the buffered KEY in addition to one complete mini-GOP. */
+    const unsigned capacity = max_group + (unsigned)tpl;
     const char* gop = getenv("SVT_AV2_GOP_SEARCH");
     const int search_spans = full_window && gop && !strcmp(gop,"regions");
+    const int color_cuts = options.scd == 1 || (gop && !strcmp(gop,"scene-color"));
+    const int detect_drift = spatial_tpl && gop && (!strcmp(gop,"scene-drift") || !strcmp(gop,"scene-color"));
+    const int detect_cuts = options.scd != 0 && spatial_tpl &&
+        (color_cuts || detect_drift || (gop && !strcmp(gop,"scene")));
+    const unsigned input_capacity = capacity + (detect_cuts && tpl_extension<2u ? 2u : tpl_extension);
+    unsigned scene_start = 0, next_cut = 0;
     const char* runs = getenv("SVT_AV2_DRAWING_RUNS");
     const int drawing_runs = max_group == 16u && runs && !strcmp(runs,"cadence");
     const int motion_layers = motion_profile && !strcmp(motion_profile, "pyramid-motion");
@@ -1408,11 +1483,12 @@ int main(int argc, char** argv) {
     const int filter_drawings = tpl && filter && !strcmp(filter,"held-drawings");
     const int temporal_filter = motion_profile && !strcmp(motion_profile, "filtered-drawing");
     uint8_t* originals = temporal_filter && frame_bytes <= SIZE_MAX / 3u ? (uint8_t*)malloc(3u * frame_bytes) : NULL;
-    unsigned group_count = 0u, group_index = 0u;
-    unsigned group_order[32] = {0};
-    uint8_t group_hidden[32] = {0};
-    int group_qp[32] = {0};
-    uint8_t* group_input = pyramid && frame_bytes <= SIZE_MAX/capacity ? (uint8_t*)malloc(capacity*frame_bytes) : NULL;
+    unsigned group_count = 0u, group_index = 0u, buffered = 0u;
+    unsigned group_order[33] = {0};
+    uint8_t group_hidden[33] = {0};
+    int group_qp[33] = {0};
+    uint8_t* group_input = pyramid && frame_bytes <= SIZE_MAX/input_capacity ?
+        (uint8_t*)malloc(input_capacity*frame_bytes) : NULL;
     uint8_t* group_recon = pyramid && recon_output && group_input ? (uint8_t*)malloc(capacity*frame_bytes) : NULL;
     const size_t superblocks=((size_t)y4m.width+63u)/64u*((y4m.height+63u)/64u);
     uint16_t* group_weights=spatial_tpl ? malloc(capacity*superblocks*sizeof(*group_weights)) : NULL;
@@ -1434,23 +1510,53 @@ int main(int argc, char** argv) {
             if (group_index == group_count) {
                 if ((tpl || dependencies || search_spans) && group_count)
                     memcpy(frame_buffer,group_input+(group_count-1u)*frame_bytes,frame_bytes);
+                buffered -= group_count;
+                if (buffered) memmove(group_input,group_input+group_count*frame_bytes,buffered*frame_bytes);
                 group_index = group_count = 0;
-                const unsigned i = frames_written % SVT_AV2_LOOKAHEAD_KEY_INTERVAL;
-                const unsigned limit = !i ? (tpl ? capacity : 1u) : max_group <= SVT_AV2_LOOKAHEAD_KEY_INTERVAL-i ? max_group :
-                    pyramid_tail ? SVT_AV2_LOOKAHEAD_KEY_INTERVAL-i : 1u;
-                while (group_count < limit &&
-                       (effective_limit < 0 || frames_written+group_count < (unsigned)effective_limit)) {
+                if (next_cut && next_cut == frames_written) {
+                    err = svt_av2_enc_request_keyframe(handle);
+                    if (err != SVT_AV2_ERROR_NONE) { exit_code=9; break; }
+                    scene_start = frames_written;
+                    next_cut = 0;
+                }
+                const unsigned i = (frames_written-scene_start) % keyint;
+                const unsigned limit = !i ? (tpl ? (capacity < keyint ? capacity : keyint) : 1u) : max_group <= keyint-i ? max_group :
+                    pyramid_tail ? keyint-i : 1u;
+                const unsigned wanted = limit + input_capacity-capacity;
+                const unsigned read_limit = keyint-i < wanted ?
+                    keyint-i : wanted;
+                while (buffered < read_limit &&
+                       (effective_limit < 0 || frames_written+buffered < (unsigned)effective_limit)) {
                     const int tag = app_read_frame_tag(input);
                     if (!tag) break;
-                    if (tag < 0 || app_read_frame_payload(input, group_input + group_count*frame_bytes, frame_bytes)) {
-                        fprintf(stderr, "error: malformed or truncated input frame %u\n", frames_written+group_count);
+                    if (tag < 0 || app_read_frame_payload(input, group_input + buffered*frame_bytes, frame_bytes)) {
+                        fprintf(stderr, "error: malformed or truncated input frame %u\n", frames_written+buffered);
                         exit_code = 3;
                         break;
                     }
-                    ++group_count;
+                    ++buffered;
                 }
+                group_count = buffered < limit ? buffered : limit;
                 if (exit_code || !group_count) break;
-                unsigned changed_at[32] = {0};
+                unsigned analysis_count = tpl_extension ? buffered : group_count;
+                if (detect_cuts) {
+                    /* Confirm against the following exposure to avoid a
+                     * one-frame flash. Neither reference tree crosses the cut. */
+                    for (unsigned j=1; j+1u<buffered; ++j) {
+                        const uint8_t* before = group_input+(j-1u)*frame_bytes;
+                        const uint8_t* after = before+frame_bytes;
+                        if (!app_scene_change(before,after,y4m.width,y4m.height,y4m.bit_depth,color_cuts) ||
+                            !app_scene_change(before,after+frame_bytes,y4m.width,y4m.height,y4m.bit_depth,color_cuts))
+                            continue;
+                        const uint8_t* earlier = j>1u ? before-frame_bytes : i ? frame_buffer : NULL;
+                        if (earlier && !app_scene_change(earlier,after,y4m.width,y4m.height,y4m.bit_depth,color_cuts))
+                            continue;
+                        if (analysis_count>j) analysis_count=j;
+                        if (j<=group_count) { group_count=j; next_cut=frames_written+j; }
+                        break;
+                    }
+                }
+                unsigned changed_at[33] = {0};
                 int sparse = 0;
                 int reordered = group_count == max_group || (pyramid_tail && group_count > 1u);
                 if (adaptive_pyramid && reordered) {
@@ -1461,13 +1567,19 @@ int main(int argc, char** argv) {
                         changed_at[j] = changed != 0;
                         if (j) changes += changed != 0;
                     }
+                    /* A slow pan can stay below the adjacent-picture threshold
+                     * at every exposure while moving visibly across the group. */
+                    if (detect_drift && !changes)
+                        for (unsigned j=1; j<group_count && !changes; ++j)
+                            changes = app_drawing_sad(group_input,group_input+j*frame_bytes,
+                                y4m.width,y4m.height,y4m.bit_depth)>576u;
                     /* Repeated drawings at 8/12 fps benefit from keeping the last displayed
                      * drawing as the predictor. Dense motion can use both endpoints. */
                     sparse = drawing_runs && 2u*changes < group_count;
                     reordered = sparse ? 0 : motion_layers ? 2u*changes >= group_count :
                         pyramid_tail ? changes != 0u : changes >= 4u;
                 }
-                unsigned span_at[32]={0};
+                unsigned span_at[33]={0};
                 if (search_spans && reordered && i && app_choose_spans(group_input,frame_buffer,frame_bytes,
                         group_count,y4m.width,y4m.height,y4m.bit_depth,span_at)) { exit_code=7; break; }
                 const int buffered_key = tpl && !i;
@@ -1486,7 +1598,7 @@ int main(int argc, char** argv) {
                     j += span;
                 }
                 if (tpl) {
-                    if (app_tpl_group(group_input,frame_buffer,frame_bytes,group_count,group_order,
+                    if (app_tpl_group(group_input,frame_buffer,frame_bytes,group_count,analysis_count,group_order,
                             buffered_key,(int)y4m.width,(int)y4m.height,y4m.bit_depth,options.qp,group_qp,group_weights,root_policy,reuse_qp)) {
                         exit_code=7;
                         break;

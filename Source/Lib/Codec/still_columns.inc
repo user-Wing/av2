@@ -306,3 +306,4 @@ done:
     for (i=0;i<n;++i) {if (cols[i].handle) svt_av2_enc_deinit(&cols[i].handle);free(cols[i].qindex);free(cols[i].gdf_flags);}
     return err;
 }
+

@@ -77,6 +77,7 @@ void svt_av2_sequence_header_config_default(SvtAv2SequenceHeaderConfig* cfg,
     if (cfg == NULL) {
         return;
     }
+    cfg->order_hint_bits = 8u;
     cfg->seq_header_id = 0u;
     cfg->seq_profile_idc = SVT_AV2_SEQ_PROFILE_MAIN_420_10_IP0;
     cfg->seq_level_idx = 0u;
@@ -159,7 +160,8 @@ static int seq_validate_config(const SvtAv2SequenceHeaderConfig* cfg,
 
 int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
                                        const SvtAv2SequenceHeaderConfig* cfg) {
-    if (cfg != NULL && (cfg->enable_ccso64 || cfg->enable_pc_wiener || cfg->enable_cdef)) return SVT_AV2_BW_ERROR_RANGE;
+    if (cfg != NULL && (!cfg->order_hint_bits || cfg->order_hint_bits > 16u ||
+        cfg->enable_ccso64 || cfg->enable_pc_wiener || cfg->enable_cdef)) return SVT_AV2_BW_ERROR_RANGE;
     if (bw == NULL || cfg == NULL) {
         return SVT_AV2_BW_ERROR_NULL;
     }
@@ -320,7 +322,7 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
         return status;
     }
     /* enable_ref_frame_mvs == 0: reduced_ref_frame_mvs_mode is not written. */
-    if ((status = seq_write_bits(bw, 7u, 4u)) != SVT_AV2_BW_OK) { /* order_hint_bits_minus_1: eight bits */
+    if ((status = seq_write_bits(bw, cfg->order_hint_bits-1u, 4u)) != SVT_AV2_BW_OK) { /* order_hint_bits_minus_1 */
         return status;
     }
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_refmvbank */
@@ -692,7 +694,10 @@ int svt_av2_sequence_header_write(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* disable_loopfilters_across_tiles */
         return status;
     }
-    if ((status = seq_write_bit(bw, cfg->enable_cdef)) != SVT_AV2_BW_OK) { /* enable_cdef */
+    /* Frozen single-picture value: KEY sequences keep enable_cdef = 0 so the
+     * historical still path is byte-identical. P-frame CDEF is signalled on the
+     * multi-frame writer only (see svt_av2_sequence_header_write_multi). */
+    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_cdef */
         return status;
     }
     if ((status = seq_write_bit(bw, cfg->enable_gdf)) != SVT_AV2_BW_OK) return status;

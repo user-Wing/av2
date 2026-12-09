@@ -11,10 +11,14 @@ typedef struct SvtAv2TileBlockMode {
     int32_t mv_x, mv_y;
     uint32_t reference_rank; /* Read only in two-logical-reference tiles. */
     int32_t second_x, second_y; /* Second Q3 vector of a compound block. */
+    /* M6.13 skip_mode: when set the block signals only skip_mode + DRL and
+     * takes mode/reference/MV from the skip candidate list. */
+    uint32_t skip_mode;
 } SvtAv2TileBlockMode;
 typedef struct SvtAv2MotionCell {
     int32_t mv_x, mv_y;
     uint8_t valid, is_inter, is_new, skip_txfm; /* is_inter: 0 intra, 1 + inter rank. */
+    uint8_t skip_mode; /* M6.13: feeds av2_get_skip_mode_context(). */
     int32_t second_x, second_y;
 } SvtAv2MotionCell;
 typedef struct SvtAv2MotionSyntax {
@@ -26,6 +30,7 @@ typedef struct SvtAv2MotionSyntax {
     uint32_t compound_average; /* Inter leaves use the two zero global motion vectors. */
     uint32_t opposite_directions; /* Rank 0 is future and rank 1 is past at a paired midpoint. */
     uint32_t ref_distance[2]; /* Both nonzero only for supported two-past projection. */
+    uint32_t skip_mode_enabled; /* Mirrors the frame-level skip_mode_flag. */
 } SvtAv2MotionSyntax;
 typedef struct SvtAv2MotionPrefix {
     const SvtAv2BlockView* blocks;

@@ -34,6 +34,8 @@ typedef struct SvtAv2EncoderContext {
     SvtAv2EncoderConfig config;
     uint32_t           pictures_sent;
     uint32_t           pictures_encoded;
+    uint32_t           gop_start;
+    int                key_requested;
     int                fatal_error;
 
     /* --- M1->M2 (T013) synchronous single-frame pipeline state -------------
@@ -120,6 +122,8 @@ typedef struct SvtAv2EncoderContext {
     uint8_t adaptive_pyramid, pyramid_span, tree_full, motion_layers, display_all_slots, drawing_runs;
     uint8_t drawing_cadence;
     uint8_t latest_slot;
+    uint32_t keyint, order_hint_bits;
+    unsigned exact_holds, previous_anchor_input, repeat_anchor_input;
     uint32_t anchor_display, previous_anchor_display, slot_display[6];
     uint16_t anchor_source[SVT_AV2_ANCHOR_GRID_COUNT];
     uint64_t inter_skip_trials, inter_skip_accepts;

@@ -1,6 +1,7 @@
 #include "motion_syntax.h"
 #include "entropy_models.h"
 #include "motion_two_ref_mvp.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -240,7 +241,49 @@ int svt_av2_motion_write_block_delta(SvtAv2MotionSyntax* s, SvtAv2EntropyEncoder
         }
     }
     uint32_t is_new = m->is_inter && (dx != 0 || dy != 0);
-    int st = symbol(e, inter_cdf[ictx], SVT_AV2_MODEL_INTRA_INTER + ictx, m->is_inter);
+    int st;
+    /* M6.13 skip_mode. The frame header already wrote skip_mode_flag; when it is
+     * on, the decoder's read_skip_mode() runs for every leaf that
+     * is_skip_mode_allowed() accepts (frame flag set, non-intra region, block
+     * large enough for compound). A skip block then codes only skip_mode + DRL
+     * and returns: mode, reference, MVD and the whole coefficient block are
+     * implied by the skip candidate list. AVM order in pack_inter_mode_mvs()
+     * is write_skip_mode -> write_is_inter -> ...
+     *
+     * The CDF reuses SVT_AV2_MODEL_SKIP rows 3..5 (the model has 6 rows; the
+     * skip_txfm symbol below already owns rows 0..2). Reusing rows keeps the
+     * generated model table and every model id unchanged. */
+    if (s->skip_mode_enabled) {
+        /* The decoder calls read_skip_mode() before it knows whether the block
+         * is intra or inter (decodemv.c: the call sits above the is_inter
+         * symbol), so EVERY leaf codes this bit -- intra blocks too, where it
+         * is necessarily 0 (skip mode implies compound reference). */
+
+        /* av2_get_skip_mode_context() sums the skip_mode flag of the already
+         * decoded neighbours. Use the same four spatial neighbours this writer
+         * already consults, which is the closest match to the decoder's
+         * neighbour line buffer for a single split-free leaf. */
+        uint32_t sm_ctx = 0;
+        for (uint32_t i = 0; i < 4u; ++i)
+            if (neigh[i] != NULL) sm_ctx += neigh[i]->skip_mode;
+        if (sm_ctx > 2u) sm_ctx = 2u;
+        const uint32_t sm_value = (m->is_inter && m->skip_mode) ? 1u : 0u;
+        st = svt_av2_entropy_encode_model(e, SVT_AV2_MODEL_SKIP_MODE + sm_ctx, NULL, 2u, sm_value);
+        if (st != 0) return st;
+        if (sm_value) {
+            /* DRL index 0 only, matching this encoder's single-candidate MVP. */
+            st = symbol(e, drl_cdf[ctx], SVT_AV2_MODEL_DRL + ctx, 0u);
+            if (st == 0) {
+                const SvtAv2MotionCell value = {m->mv_x, m->mv_y, 1u, reference_plus_one, 0u,
+                    (uint8_t)skip_txfm, 1u /* skip_mode */, 0, 0};
+                for (int32_t yy = y; yy < y + h; ++yy)
+                    for (int32_t xx = x; xx < x + w; ++xx)
+                        s->cells[(size_t)yy * s->cols + (uint32_t)xx] = value;
+            }
+            return st;
+        }
+    }
+    st = symbol(e, inter_cdf[ictx], SVT_AV2_MODEL_INTRA_INTER + ictx, m->is_inter);
     uint32_t skip_ctx = 0;
     count = 0;
     for (uint32_t i = 0; i < 4u && count < 2u; ++i)
@@ -309,6 +352,7 @@ int svt_av2_motion_write_block_delta(SvtAv2MotionSyntax* s, SvtAv2EntropyEncoder
         st = motion_write_difference(e, dx, dy, s->mv_half, s->wide_motion);
     if (st == 0) {
         SvtAv2MotionCell value = {m->mv_x,m->mv_y,1u,reference_plus_one,(uint8_t)is_new,(uint8_t)skip_txfm,
+            0u /* skip_mode */,
             compound ? m->second_x : 0,compound ? m->second_y : 0};
         for (int32_t yy = y; yy < y+h; ++yy)
             for (int32_t xx = x; xx < x+w; ++xx)

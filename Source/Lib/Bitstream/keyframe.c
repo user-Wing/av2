@@ -216,7 +216,7 @@ static int write_closed_loop_key_obu(SvtAv2BitWriter* bw, uint32_t width,
 static int encode_sequence_header_ex(uint32_t width, uint32_t height,
                                          uint32_t bit_depth, uint32_t chroma_format, uint32_t low_delay_p,
                                          uint32_t still_picture, uint32_t chroma_dct_only, uint32_t enable_cfl_intra, uint32_t enable_mrls, uint32_t enable_mhccp, uint32_t enable_ccso64, uint32_t enable_pc_wiener,
-                                         uint32_t dual_ref, uint32_t enable_intra_ist, uint32_t enable_intra_edge_filter, uint32_t enable_ibp, uint32_t enable_cdef, uint32_t enable_gdf, int8_t uv_delta_q,
+                                         uint32_t dual_ref, uint32_t enable_intra_ist, uint32_t enable_intra_edge_filter, uint32_t enable_ibp, uint32_t enable_cdef, uint32_t enable_gdf, int8_t uv_delta_q, uint32_t order_hint_bits,
                                          uint8_t* out, size_t out_cap,
                                          size_t* out_size) {
     if (out == NULL || out_size == NULL) {
@@ -232,6 +232,7 @@ static int encode_sequence_header_ex(uint32_t width, uint32_t height,
     scfg.bit_depth = bit_depth;
     scfg.chroma_format = chroma_format;
     scfg.low_delay_p = low_delay_p;
+    scfg.order_hint_bits = order_hint_bits;
     scfg.pyramid_slots = dual_ref >= 3u ? dual_ref+1u : 0u;
     scfg.dual_ref = dual_ref != 0u;
     scfg.chroma_dct_only = chroma_dct_only;
@@ -310,7 +311,7 @@ int svt_av2_pack_still_columns(const SvtAv2FrameHeaderConfig* cfg, const SvtAv2C
     size_t prefix=0;
     int st=encode_sequence_header_ex(cfg->frame_width,cfg->frame_height,cfg->bit_depth,cfg->chroma_format,
         0u,1u,1u,svt_av2_frame_header_use_cfl(cfg),cfg->enable_mrls,cfg->enable_mhccp,0u,cfg->enable_pc_wiener,0u,
-        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,0u,cfg->enable_gdf,cfg->uv_delta_q,
+        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,0u,cfg->enable_gdf,cfg->uv_delta_q,8u,
         out,capacity,&prefix);
     if (st) return st;
     uint8_t* payload=(uint8_t*)malloc(capacity-prefix);
@@ -341,7 +342,7 @@ int svt_av2_pack_still_columns(const SvtAv2FrameHeaderConfig* cfg, const SvtAv2C
 
 int svt_av2_encode_sequence_header_multi(uint32_t width, uint32_t height,
     uint8_t* out, size_t out_cap, size_t* out_size) {
-    return encode_sequence_header_ex(width, height, 8u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, out, out_cap, out_size);
+    return encode_sequence_header_ex(width, height, 8u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 8u, out, out_cap, out_size);
 }
 
 int svt_av2_encode_keyframe_64x64_multi(const uint8_t* y, size_t y_stride,
@@ -411,7 +412,7 @@ static int emit_frame_packet(const SvtAv2FrameHeaderConfig* cfg, uint32_t frame_
             cfg->chroma_format, low_delay_p, !cfg->multi_frame, cfg->m5_intra_modes >= 2u,
             svt_av2_frame_header_use_cfl(cfg), cfg->enable_mrls, cfg->enable_mhccp,
             cfg->ccso64 != NULL, cfg->enable_pc_wiener, cfg->pyramid_slots ? cfg->pyramid_slots-1u : cfg->dual_ref, cfg->enable_intra_ist,
-            cfg->enable_intra_edge_filter, cfg->enable_ibp, cfg->cdef_primary != 0u, cfg->enable_gdf, cfg->uv_delta_q, out, out_cap, &prefix);
+            cfg->enable_intra_edge_filter, cfg->enable_ibp, cfg->cdef_primary != 0u, cfg->enable_gdf, cfg->uv_delta_q, cfg->order_hint_bits, out, out_cap, &prefix);
     } else if (cfg->paired_role != SVT_AV2_ONLY_MIDPOINT && cfg->paired_role != SVT_AV2_FIRST_MIDPOINT &&
                cfg->paired_role != SVT_AV2_HIDDEN_MIDPOINT) {
         SvtAv2BitWriter delimiter;
@@ -462,7 +463,8 @@ int svt_av2_encode_packet_video_models(const SvtAv2FrameHeaderConfig* cfg, uint3
     uint8_t* out, size_t out_cap, size_t* out_size, SvtAv2EntropyModels* end_models) {
     if (out_size != NULL) *out_size = 0u;
     if (cfg == NULL || end_models == NULL) return SVT_AV2_BW_ERROR_NULL;
-    if (!cfg->multi_frame || cfg->entropy_adaptation != 1u || cfg->order_hint != (frame_index & 255u) ||
+    if (!cfg->multi_frame || cfg->entropy_adaptation != 1u || cfg->order_hint_bits < 1u ||
+        cfg->order_hint_bits > 16u || cfg->order_hint != (frame_index & ((1u << cfg->order_hint_bits)-1u)) ||
         cfg->inter_frame != (frame_index != 0u ? 1u : 0u) || end_models == cfg->primary_models)
         return SVT_AV2_BW_ERROR_RANGE;
     return emit_frame_packet(cfg, frame_index, blocks, block_count, modes, mode_count,
@@ -750,7 +752,7 @@ int svt_av2_ccso64_header_size(const SvtAv2FrameHeaderConfig* cfg,SvtAv2Ccso64He
     int st=encode_sequence_header_ex(cfg->frame_width,cfg->frame_height,cfg->bit_depth,
         cfg->chroma_format,0u,1u,cfg->m5_intra_modes>=2u,cfg->m5_intra_modes==4u,
         cfg->enable_mrls,cfg->enable_mhccp,cfg->ccso64!=NULL,cfg->enable_pc_wiener,0u,
-        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,cfg->cdef_primary!=0u,cfg->enable_gdf,cfg->uv_delta_q,data,sizeof(data),&prefix);
+        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,cfg->cdef_primary!=0u,cfg->enable_gdf,cfg->uv_delta_q,8u,data,sizeof(data),&prefix);
     SvtAv2BitWriter bw;svt_av2_bit_writer_init(&bw,data,sizeof(data));
     if (st==0) st=svt_av2_bit_writer_write_bit(&bw,1u);
     if (st==0) st=svt_av2_frame_header_write(&bw,cfg);

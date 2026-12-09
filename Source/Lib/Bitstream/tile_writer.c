@@ -72,6 +72,7 @@ static const uint16_t rect_cdf[64] = {
 /* One report for a successful formal P tile only. RD trial trees always have
  * a null trace pointer and never query the environment or snapshot the coder. */
 typedef struct TileInterTrace {
+    uint64_t extended_intra, delta_angle, edge_intra;
     uint64_t intra_leaves, inter_leaves, skip_txfm_leaves, newmv_leaves;
     uint64_t zero_mv_leaves, fractional_mv_leaves, compound_leaves, moving_compound;
     uint64_t coeff_slots[3], nonzero[3], inter_nonzero[3];
@@ -99,6 +100,7 @@ static void tile_trace_print(const TileInterTrace* t, const SvtAv2FrameHeaderCon
         ",\"chroma_format\":%" PRIu32 ",\"base_q_idx\":%" PRIu32
         ",\"mv_half\":%" PRIu32 ",\"entropy_adaptation\":%" PRIu32
         ",\"leaf_counts\":{\"intra\":%" PRIu64 ",\"inter\":%" PRIu64
+        ",\"extended_intra\":%" PRIu64 ",\"delta_angle\":%" PRIu64 ",\"edge_intra\":%" PRIu64
         ",\"compound\":%" PRIu64 ",\"moving_compound\":%" PRIu64 ",\"skip_txfm\":%" PRIu64 ",\"newmv\":%" PRIu64 ",\"zero_mv\":%" PRIu64 ",\"fractional_mv\":%" PRIu64 "}"
         ",\"coeff_slots_yuv\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]"
         ",\"nonzero_yuv\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]"
@@ -108,6 +110,7 @@ static void tile_trace_print(const TileInterTrace* t, const SvtAv2FrameHeaderCon
         ",\"tile_header_bytes\":%zu,\"tile_entropy_bytes\":%zu,\"tile_payload_bytes\":%zu}\n",
         cfg->order_hint, cfg->frame_width, cfg->frame_height, cfg->bit_depth, cfg->chroma_format,
         cfg->base_q_idx, cfg->mv_half, cfg->entropy_adaptation, t->intra_leaves, t->inter_leaves,
+        t->extended_intra, t->delta_angle, t->edge_intra,
         t->compound_leaves, t->moving_compound, t->skip_txfm_leaves, t->newmv_leaves, t->zero_mv_leaves, t->fractional_mv_leaves,
         t->coeff_slots[0], t->coeff_slots[1], t->coeff_slots[2], t->nonzero[0], t->nonzero[1], t->nonzero[2],
         t->inter_nonzero[0], t->inter_nonzero[1], t->inter_nonzero[2], t->partition_q12, t->motion_q12,
@@ -545,7 +548,14 @@ static int tile_leaf_write(TileTree* tree, const SvtAv2BlockView* b) {
                 const uint32_t frac_mask = (1u << tree->motion.mv_half) - 1u;
                 trace->fractional_mv_leaves +=
                     (((uint32_t)mode->mv_x | (uint32_t)mode->mv_y) & frac_mask) != 0u;
-            } else ++trace->intra_leaves;
+            } else {
+                const unsigned intra_mode = tree->blocks[tree->next].intra_mode;
+                ++trace->intra_leaves;
+                trace->extended_intra += intra_mode >= 4u;
+                trace->delta_angle += intra_mode >= 14u;
+                trace->edge_intra += intra_mode >= 4u && ((b->x/64u+1u)*64u > tree->geometry.visible_width ||
+                    (b->y/64u+1u)*64u > tree->geometry.visible_height);
+            }
         }
     }
     /* Fixed AVM blockd.c av2_get_joint_mode: an inter neighbour contributes
@@ -677,6 +687,7 @@ static int tile_motion_init(SvtAv2MotionSyntax* motion, const SvtAv2FrameHeaderC
         motion->opposite_directions = cfg->paired_role >= SVT_AV2_ONLY_MIDPOINT;
         motion->ref_distance[0] = cfg->ref_distance[0];
         motion->ref_distance[1] = cfg->ref_distance[1];
+        motion->skip_mode_enabled = cfg->skip_mode_enabled;
     }
     return st;
 }
@@ -763,8 +774,9 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
     if (session == NULL) return SVT_AV2_ENTROPY_ERROR_NULL;
     *session = NULL;
     if (cfg == NULL) return SVT_AV2_ENTROPY_ERROR_NULL;
-    if (!tile_mv_precision_valid(cfg) || !svt_av2_frame_header_video_cfl_valid(cfg))
+    if (!tile_mv_precision_valid(cfg) || !svt_av2_frame_header_video_cfl_valid(cfg)) {
         return SVT_AV2_ENTROPY_ERROR_RANGE;
+    }
     if (svt_av2_ccso64_validate(cfg->ccso64, cfg->frame_width, cfg->frame_height,
         cfg->bit_depth, cfg->chroma_format) != 0 ||
         (cfg->ccso64 && (cfg->multi_frame || cfg->inter_frame || cfg->sb_shift != 4u)))
@@ -777,8 +789,9 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
         cfg->frame_width > 4096u || cfg->frame_height > 2160u ||
         (cfg->bit_depth != 8u && cfg->bit_depth != 10u) ||
         (cfg->chroma_format != 1u && cfg->chroma_format != 3u) ||
-        (cfg->bit_depth == 8u && cfg->chroma_format == 3u) || cfg->inter_frame > 1u)
+        (cfg->bit_depth == 8u && cfg->chroma_format == 3u) || cfg->inter_frame > 1u) {
         return SVT_AV2_ENTROPY_ERROR_RANGE;
+    }
     SvtAv2TileRateSession* s = (SvtAv2TileRateSession*)calloc(1u, sizeof(*s));
     if (s == NULL) return SVT_AV2_ENTROPY_ERROR_NO_SPACE;
     if (svt_av2_frame_geometry_init_ex(&s->tree.geometry, cfg->frame_width,
@@ -815,7 +828,9 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
     }
     if (s->inter_frame) {
         const int st = tile_motion_init(&s->tree.motion, cfg);
-        if (st != 0) { svt_av2_tile_rate_free(s); return st; }
+        if (st != 0) {
+            svt_av2_tile_rate_free(s); return st;
+        }
     }
     *session = s;
     return 0;

@@ -68,6 +68,10 @@ SvtAv2Error svt_av2_cdef_luma_apply(SvtAv2FrameBuffer* recon, uint32_t primary, 
         const int scale = SVT_AV2_MIN(12, floor_log2(variance >> 6));
         const int strength = (((int)primary << shift) * (4 + scale) + 8) >> 4;
         if (!strength) continue;
+        /* Note: this form was measured to be much closer to the reference
+         * decoder than max(0, 4 - floor_log2(strength)) at 10-bit
+         * (2.7k vs 280k differing samples on a 24-frame 1080p window).
+         * Keep it until the exact AVM damping convention is established. */
         const int damp = SVT_AV2_MAX(0, 4 + shift - floor_log2(strength));
         const int odd = (strength >> shift) & 1;
         for (int y = by; y < by + 8; ++y) for (int x = bx; x < bx + 8; ++x) {

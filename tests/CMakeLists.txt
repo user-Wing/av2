@@ -409,6 +409,12 @@ if(SVT_AV2_PYTHON)
 
     # Real oracle round-trip; only registered when the oracle was located.
     if(SVT_AV2_ORACLE_FOUND)
+        if(TARGET SvtAv2EncApp AND SVT_AV2_SPEED_PROFILE AND SVT_AV2_STILL_PROFILE AND
+           SVT_AV2_EXPERIMENTAL_VIDEO_CFL AND SVT_AV2_EXPERIMENTAL_DCT64_MATCH)
+            add_test(NAME pyramid_scene_seek
+                COMMAND "${SVT_AV2_PYTHON}" "${SVT_AV2_CONFORMANCE_DIR}/pyramid_scene.py"
+                        "$<TARGET_FILE:SvtAv2EncApp>" "${SVT_AV2_AVMDEC}")
+        endif()
         add_test(NAME runner_oracle_smoke
             COMMAND "${SVT_AV2_PYTHON}" "${SVT_AV2_TOOLS_DIR}/run_matrix.py"
                     --smoke --entry gradient_64x64_1f_420

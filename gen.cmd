@@ -1,0 +1,3 @@
+git --no-pager diff --no-index "C:\Private\ffmpeg-native\deps-full\AV2\svt-av2\artifacts\m84-inter\src\Source\Lib\Encoder\rd_frame.c" "C:\Private\ffmpeg-native\deps-full\AV2\svt-av2\artifacts\m87-lambda\src\Source\Lib\Encoder\rd_frame.c" >> "C:\Private\ffmpeg-native\deps-full\AV2\svt-av2\artifacts\m87-lambda\m87-lambda-model.patch" 2>nul
+git --no-pager diff --no-index "C:\Private\ffmpeg-native\deps-full\AV2\svt-av2\artifacts\m84-inter\src\Source\Lib\Codec\encoder.c" "C:\Private\ffmpeg-native\deps-full\AV2\svt-av2\artifacts\m87-lambda\src\Source\Lib\Codec\encoder.c" >> "C:\Private\ffmpeg-native\deps-full\AV2\svt-av2\artifacts\m87-lambda\m87-lambda-model.patch" 2>nul
+

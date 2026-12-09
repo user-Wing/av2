@@ -46,6 +46,17 @@ _PYRAMID = {
     "pyramid-span-rd": ("pyramid-window", 30, {**_WIDE, "SVT_AV2_GOP_SEARCH": "regions"}),
     "pyramid-quality": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "multi-rd"}),
     "pyramid-quality-joint": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd"}),
+    "pyramid-lookahead": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
+                                            "SVT_AV2_TEMPORAL_ALLOC": "lookahead"}),
+    "pyramid-scene": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
+                                       "SVT_AV2_TEMPORAL_ALLOC": "lookahead", "SVT_AV2_GOP_SEARCH": "scene"}),
+    "pyramid-adaptive": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
+                                            "SVT_AV2_TEMPORAL_ALLOC": "lookahead", "SVT_AV2_GOP_SEARCH": "scene-drift"}),
+    "pyramid-animation": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
+                                              "SVT_AV2_TEMPORAL_ALLOC": "lookahead", "SVT_AV2_GOP_SEARCH": "scene-color",
+                                              "SVT_AV2_DRAWING_RUNS": "exact", "SVT_AV2_VIDEO_INTRA_REFINE": "all-blocks"}),
+    "pyramid-long": ("pyramid-window", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
+                                           "SVT_AV2_TEMPORAL_ALLOC": "lookahead", "SVT_AV2_GOP_SEARCH": "scene"}),
     "pyramid-direct-roots": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
                                                "SVT_AV2_TEMPORAL_ALLOC": "direct-roots"}),
     "pyramid-protected-roots": ("pyramid16", 30, {**_SPATIAL_RECT, "SVT_AV2_COMPOUND_MV": "joint-rd",
@@ -81,6 +92,11 @@ def joint_motion(encoder, source, output, qp, frames=None, recon=None):
         "--key-qp", str(max(1, qp - 40)), "--anchor-qp", str(max(1, qp - 20)),
         "--dual-ref-cadence", "adaptive", "--rd-lambda", "avm-ai150",
     ]
+    # M6.13: allow sweeping --rd-lambda-scale without touching the profile.
+    # Unset keeps the historical command byte-identical.
+    _lam_scale = os.environ.get("M6_RD_LAMBDA_SCALE")
+    if _lam_scale:
+        command.extend(["--rd-lambda-scale", str(int(_lam_scale))])
     if frames is not None:
         command.extend(["--frames", str(frames)])
     if recon is not None:
@@ -88,7 +104,7 @@ def joint_motion(encoder, source, output, qp, frames=None, recon=None):
     return command, settings
 
 
-def video_profile(profile, encoder, source, output, qp, frames=None, recon=None):
+def video_profile(profile, encoder, source, output, qp, frames=None, recon=None, keyint=None, scd=None):
     command, settings = joint_motion(encoder, source, output, qp, frames, recon)
     if profile in ("anchor-gdf", "anchor-deep-key", "drawing-rd"):
         settings.update(SVT_AV2_MOTION_Q="rotating-anchor", SVT_AV2_TEMPORAL_ME="1", SVT_AV2_GDF_SEARCH="sampled")
@@ -106,6 +122,21 @@ def video_profile(profile, encoder, source, output, qp, frames=None, recon=None)
                         SVT_AV2_VIDEO_KEY_SEARCH="deep", SVT_AV2_STILL_RECT_RD="deep", SVT_AV2_RECT_RDOQ="1")
         settings.update(extra)
         command[command.index("--key-qp") + 1] = str(max(1, qp - offset))
+    if keyint is None and profile == "pyramid-animation":
+        keyint = 1025
+    if keyint is not None:
+        command.extend(["--keyint", str(keyint)])
+    if scd is not None:
+        command.extend(["--scd", str(scd)])
+    # M6.13: QP overrides are applied LAST so the profile's own adjustments
+    # (e.g. pyramid16 sets --key-qp to qp-40) cannot silently undo them.
+    # Unset keeps the historical command byte-identical.
+    _key_off = os.environ.get("M6_KEY_QP_OFFSET")
+    if _key_off:
+        command[command.index("--key-qp") + 1] = str(max(1, qp + int(_key_off)))
+    _anchor_off = os.environ.get("M6_ANCHOR_QP_OFFSET")
+    if _anchor_off:
+        command[command.index("--anchor-qp") + 1] = str(max(1, qp + int(_anchor_off)))
     return command, settings
 
 
@@ -116,17 +147,19 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--qp", required=True, type=int)
     parser.add_argument("--frames", type=int, help="Encode up to this many frames (default: until EOF)")
+    parser.add_argument("--keyint", type=int, help="Maximum keyframe interval in display frames")
+    parser.add_argument("--scd", type=int, choices=(0, 1), help="Enable color scene detection with pyramid lookahead")
     parser.add_argument("--export-recon", type=Path)
     parser.add_argument("--profile", choices=("anchor-gdf", "anchor-deep-key", "drawing-rd", "joint-motion",
                                               "paired-refs", "quartet-refs", "adaptive-gop", "block-motion", *_PYRAMID),
                         default="joint-motion", help="Video coding and motion search profile. Hierarchical profiles "
-                        "buffer up to 8, 16 or 32 pictures depending on the prediction structure.")
+                        "use up to 32 pictures per group; extended TPL reads up to 8 more pictures.")
     args = parser.parse_args()
     paths = [p.resolve() for p in (args.encoder, args.input, args.output, args.export_recon) if p]
     if len(set(paths)) != len(paths):
         parser.error("Input, encoder, output and reconstruction must have distinct paths")
     command, settings = video_profile(args.profile, args.encoder.resolve(), args.input, args.output,
-                                      args.qp, args.frames, args.export_recon)
+                                      args.qp, args.frames, args.export_recon, args.keyint, args.scd)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SVT_AV2_")}
     return subprocess.run(command, env=dict(env, **settings)).returncode
 

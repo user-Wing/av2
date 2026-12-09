@@ -88,6 +88,7 @@ uint32_t svt_av2_sequence_header_min_level_for_size(uint32_t width,
 /* ---- encoder-side configuration ----------------------------------------- */
 
 typedef struct SvtAv2SequenceHeaderConfig {
+    uint32_t order_hint_bits;
     uint32_t seq_header_id;              /* uvlc, < MAX_SEQ_NUM (16)        */
     uint32_t seq_profile_idc;            /* f(5), 0..31                     */
     uint32_t seq_level_idx;              /* f(5), Table A.8; <22 or 31      */
@@ -143,7 +144,7 @@ int svt_av2_sequence_header_write(SvtAv2BitWriter* bw,
  *   seq_lcr_id=0, still_picture=0, max_tlayer_id=0, max_mlayer_id=0 (so
  *   seq_max_mlayer_cnt_minus_1 is not written), monotonic_output_order_flag=1,
  *   seq_initial_display_delay_present_flag=0, decoder_model_info_present_flag=0,
- *   order_hint_bits_minus_1=0, explicit_ref_frame_map=0, enable_bru=0,
+ *   configurable order_hint_bits (default 8), explicit_ref_frame_map=low_delay_p, enable_bru=0,
  *   enable_short_refresh_frame_flags=0, enable_avg_cdf=1 + avg_cdf_type=1,
  *   seq_choose_screen_content_tools=1 + seq_choose_integer_mv=1,
  *   cdef_on_skip_txfm_always_on=0 (=> ADAPTIVE).

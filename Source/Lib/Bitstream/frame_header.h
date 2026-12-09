@@ -41,7 +41,7 @@
  * written before the screen-content flags, matching the AVM read order:
  *   f(1)   immediate_output_frame                   = 1
  *   f(1)   frame_size_override_flag                 = 0
- *   f(8)   order_hint                              = cfg->order_hint
+ *   f(n)   order_hint                              = cfg->order_hint
  * The frame stays all-intra CLOSED_LOOP_KEY; refresh flags are inferred.
  *
  * Every other frame-header field is zero-bit for this configuration; the
@@ -100,11 +100,10 @@ typedef struct SvtAv2FrameHeaderConfig {
     uint32_t sb_shift;
     /* Multi-frame stream (single_picture_header_flag == 0). Adds the
      * immediate_output_frame and frame_size_override_flag bits that a single
-     * picture header derives (spec 5.18.2 p.98). order_hint occupies eight bits
-     * because the multi-frame sequence header writes order_hint_bits_minus_1=7. */
+     * picture header derives (spec 5.18.2 p.98). The sequence sets the hint width. */
     uint32_t multi_frame;
     uint32_t paired_role; /* Zero for normal display order, otherwise one of the anchor/midpoint roles above. */
-    uint32_t order_hint; /* eight-bit multi-frame order, ignored for still pictures */
+    uint32_t order_hint, order_hint_bits; /* local display order, ignored for still pictures */
     uint32_t reduced_tx_set; /* M2=2 forces DCT_DCT; M1 regression=0 */
     uint32_t inter_frame;               /* OBU_REGULAR_TILE_GROUP with one logical reference. */
     uint32_t bit_depth;
@@ -137,6 +136,7 @@ typedef struct SvtAv2FrameHeaderConfig {
     uint32_t regular_filter; /* Override fixed SHARP with EIGHTTAP_REGULAR in quarter-pel P. */
     uint32_t sharp_filter; /* 1: fixed MULTITAP_SHARP in fractional P. */
     uint32_t retain_reference; /* Single-slot P only: 1 leaves the slot intact. */
+    uint32_t skip_mode_enabled; /* M6.13: frame-level skip_mode_flag (inter only). */
     uint32_t dual_ref; /* 1: two physical DPB slots, as signaled by the sequence. */
     uint32_t refresh_mask; /* Dual P only: bit n refreshes slot n. KEY infers both. */
     uint32_t pyramid_slots, secondary_slot, compound_average;

@@ -165,6 +165,10 @@ def generate(avm, dest, evidence):
         families.append((key, name, [entries] * 4))
     path = (6, 0, 8)
     families.append(('MV_QUARTER_BIT8', 'default_nmv_context', [[(path, *nmv[path])]] * 4))
+    # M6.13: skip_mode cdfs, appended LAST so every existing model id keeps its
+    # numeric value (inserting into MODE would shift 20+ ids).
+    _skip_mode = list(rows(initializer(tables["modes"], "default_skip_mode_cdfs")))
+    families.append(("SKIP_MODE", "default_skip_mode_cdfs", [_skip_mode] * 4))
     dest.mkdir(parents=True, exist_ok=True)
     evidence.mkdir(parents=True, exist_ok=True)
     defines, ns, allq, manifest, checks = [], [], [[] for _ in range(4)], [], []

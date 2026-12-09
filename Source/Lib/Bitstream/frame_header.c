@@ -39,6 +39,7 @@ void svt_av2_frame_header_config_default(SvtAv2FrameHeaderConfig* cfg,
     cfg->multi_frame = 0u;
     cfg->paired_role = 0u;
     cfg->order_hint = 0u;
+    cfg->order_hint_bits = 8u;
     cfg->reduced_tx_set = 0u;
     cfg->inter_frame = 0u;
     cfg->mv_half = 0u;
@@ -46,6 +47,7 @@ void svt_av2_frame_header_config_default(SvtAv2FrameHeaderConfig* cfg,
     cfg->regular_filter = 0u;
     cfg->sharp_filter = 0u;
     cfg->retain_reference = 0u;
+    cfg->skip_mode_enabled = 0u;
     cfg->dual_ref = 0u;
     cfg->refresh_mask = 0u;
     cfg->reference_slot = cfg->secondary_slot = cfg->pyramid_slots = cfg->compound_average = cfg->inter_intra_search = 0u;
@@ -237,8 +239,11 @@ int svt_av2_frame_header_write(SvtAv2BitWriter* bw,
     if (cfg->enable_gdf > 1u || cfg->gdf_code > 16u || (cfg->gdf_code && (!cfg->enable_gdf ||
         (cfg->inter_frame && !cfg->multi_frame) || cfg->sb_shift != 4u)) || (cfg->enable_gdf && !cfg->multi_frame && !cfg->gdf_code))
         return SVT_AV2_BW_ERROR_RANGE;
-    if (cfg->cdef_primary > 15u || (cfg->cdef_primary && (cfg->multi_frame || cfg->inter_frame ||
-        cfg->chroma_format != 1u))) return SVT_AV2_BW_ERROR_RANGE;
+    /* M6.13: P frames may now signal luma CDEF. Key-frame-only configuration
+     * keeps the historical single-picture path unchanged (chroma must stay
+     * 4:2:0 and the primary strength within 1..15). */
+    if (cfg->cdef_primary > 15u || (cfg->cdef_primary && cfg->chroma_format != 1u))
+        return SVT_AV2_BW_ERROR_RANGE;
     if (cfg->pc_wiener_unit && cfg->pc_wiener_unit != 64u && cfg->pc_wiener_unit != 128u &&
         cfg->pc_wiener_unit != 256u) return SVT_AV2_BW_ERROR_RANGE;
     if (cfg->enable_pc_wiener > 1u || (cfg->enable_pc_wiener &&
@@ -267,7 +272,7 @@ int svt_av2_frame_header_write(SvtAv2BitWriter* bw,
          * bridge frame => written) and frame_size_override_flag == 0 so the
          * frame size comes from the sequence header (spec 5.18.2 p.98; AVM
          * decodeframe.c:8100-8102, :8167). order_hint is written below using the sequence
-         * header's eight-bit width. */
+         * header's signalled width. */
         if ((st = svt_av2_bit_writer_write_bit(bw, !hidden)) != SVT_AV2_BW_OK) {
             return st;
         }
@@ -276,9 +281,11 @@ int svt_av2_frame_header_write(SvtAv2BitWriter* bw,
         }
     }
 
-    /* Multi-frame sequence signals eight order-hint bits. */
+    if (cfg->multi_frame && (!cfg->order_hint_bits || cfg->order_hint_bits > 16u ||
+        cfg->order_hint >= (1u << cfg->order_hint_bits))) return SVT_AV2_BW_ERROR_RANGE;
+    /* Use the width signalled by this sequence. */
     if (cfg->multi_frame != 0u &&
-        (st = svt_av2_bit_writer_write_bits(bw, cfg->order_hint, 8u)) != SVT_AV2_BW_OK) return st;
+        (st = svt_av2_bit_writer_write_bits(bw, cfg->order_hint, cfg->order_hint_bits)) != SVT_AV2_BW_OK) return st;
 
     if (cfg->inter_frame) {
         /* Explicit logical primary: rank 0 with a seed, NONE otherwise.
@@ -420,7 +427,10 @@ int svt_av2_frame_header_write(SvtAv2BitWriter* bw,
     }
     if (cfg->inter_frame && (st = svt_av2_bit_writer_write_bit(bw, cfg->compound_average != 0u)) != 0) return st; /* REFERENCE_MODE_SELECT */
     /* AVM v1.0.0 permits skip mode even with a single reference. */
-    if (cfg->inter_frame && (st = svt_av2_bit_writer_write_bit(bw, 0u)) != 0) return st; /* skip_mode_flag */
+    /* M6.13: skip_mode_flag. The frozen decoder reads this bit for every
+     * non-intra frame (av2_setup_skip_mode_allowed leaves the SINGLE_REFERENCE
+     * exclusion commented out), so the write stays unconditional. */
+    if (cfg->inter_frame && (st = svt_av2_bit_writer_write_bit(bw, cfg->skip_mode_enabled != 0u)) != 0) return st;
     /* reduced_tx_set: 2 implies intra DCT; inter small transforms signal DCT_IDTX. */
     if ((st = svt_av2_bit_writer_write_bits(bw, cfg->reduced_tx_set, 2u)) != SVT_AV2_BW_OK) {
         return st;
