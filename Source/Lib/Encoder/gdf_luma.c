@@ -600,7 +600,8 @@ SvtAv2Error svt_av2_gdf_luma(SvtAv2FrameBuffer* frame, const uint16_t* guide,
 }
 
 SvtAv2Error svt_av2_gdf_select(SvtAv2FrameBuffer* recon, const SvtAv2FrameBuffer* source,
-    const uint16_t* guide, uint32_t qindex, uint32_t distance, uint32_t* code) {
+    const uint16_t* guide, const uint16_t* deblocked, uint32_t qindex, uint32_t distance,
+    uint32_t* code) {
     if (!recon || !source || !code || !guide || !recon->visible_width || !recon->visible_height ||
         source->bit_depth!=recon->bit_depth || source->visible_width!=recon->visible_width ||
         source->visible_height!=recon->visible_height) return SVT_AV2_ERROR_INVALID_PARAMETER;
@@ -608,7 +609,7 @@ SvtAv2Error svt_av2_gdf_select(SvtAv2FrameBuffer* recon, const SvtAv2FrameBuffer
     uint64_t best=UINT64_MAX;
     for (uint32_t model=0; model<4; ++model) {
         uint64_t costs[5]={0};
-        SvtAv2Error status=gdf_process(recon,guide,guide,qindex,1+4*model,distance,1,source,costs);
+        SvtAv2Error status=gdf_process(recon,guide,deblocked,qindex,1+4*model,distance,1,source,costs);
         if (status) return status;
         if (!model) best=costs[0];
         for (uint32_t strength=1; strength<=4; ++strength) if (costs[strength]<best) {

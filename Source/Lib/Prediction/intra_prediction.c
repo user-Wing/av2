@@ -703,8 +703,7 @@ SvtAv2Error svt_av2_intra_directional_predict(const SvtAv2FrameBuffer* recon,
         bottom_left, 0u, dst, stride);
 }
 
-/* AV2 CfL uses the neighbouring luma DC, not the current block mean. */
-static int32_t cfl_derive_alpha(int32_t numerator, uint32_t denominator) {
+int32_t svt_av2_linear_alpha_q8(int32_t numerator, uint32_t denominator) {
     if (numerator == 0 || denominator == 0u) return 0;
     const uint32_t n = (uint32_t)(numerator < 0 ? -numerator : numerator);
     const uint32_t sn = floor_log2_u32(n), sd = floor_log2_u32(denominator);
@@ -803,7 +802,7 @@ static SvtAv2Error cfl_parameters(const SvtAv2FrameBuffer* recon, const SvtAv2In
             sx += a; sy += c; sxx += a*a; sxy += a*c; ++samples;
         }
     }
-    *implicit_alpha = samples ? cfl_derive_alpha(sxy-(int32_t)((int64_t)sx*sy/samples),
+    *implicit_alpha = samples ? svt_av2_linear_alpha_q8(sxy-(int32_t)((int64_t)sx*sy/samples),
         (uint32_t)(sxx-(int32_t)((int64_t)sx*sx/samples))) : 0;
     return SVT_AV2_ERROR_NONE;
 }

@@ -525,14 +525,22 @@ SvtAv2Error svt_av2_partition_plan_validate_sb(const SvtAv2FrameGeometry* geomet
          (!M6_FINE16_GEOMETRY || decision<4096u || decision>11095u) &&
          (!M6_FINE16_PAIR || decision<11096u || decision>40495u) &&
          !svt_av2_partition_is_mixed_rect32(decision) && !svt_av2_partition_is_half_rect(decision) &&
-         !svt_av2_partition_is_rect16(decision)) ||
+         !svt_av2_partition_is_rect16(decision) &&
+         decision != SVT_AV2_BOTTOM_RECT_PLAN && decision != SVT_AV2_BOTTOM_STRIP_PLAN &&
+         decision != SVT_AV2_BOTTOM_UNSPLIT_PLAN) ||
         (decision >= 882u && decision <= 3282u &&
          svt_av2_partition_mixed7_plan((uint32_t)decision - 882u) != decision))
         return SVT_AV2_ERROR_INVALID_PARAMETER;
     const uint32_t col = (uint32_t)(sb_index % geometry->sb_cols);
     const uint32_t row = (uint32_t)(sb_index / geometry->sb_cols);
-    if (decision && (geometry->visible_width - col * 64u < 64u ||
-        geometry->visible_height - row * 64u < 64u)) return SVT_AV2_ERROR_INVALID_PARAMETER;
+    const uint32_t width = geometry->visible_width - col * 64u;
+    const uint32_t height = geometry->visible_height - row * 64u;
+    if (decision == SVT_AV2_BOTTOM_RECT_PLAN || decision == SVT_AV2_BOTTOM_STRIP_PLAN)
+        return width >= 64u && height < 64u ? SVT_AV2_ERROR_NONE : SVT_AV2_ERROR_INVALID_PARAMETER;
+    if (decision == SVT_AV2_BOTTOM_UNSPLIT_PLAN)
+        return width >= 64u && height > 32u && height < 64u ?
+            SVT_AV2_ERROR_NONE : SVT_AV2_ERROR_INVALID_PARAMETER;
+    if (decision && (width < 64u || height < 64u)) return SVT_AV2_ERROR_INVALID_PARAMETER;
     return SVT_AV2_ERROR_NONE;
 }
 SvtAv2Error svt_av2_partition_plan_validate(const SvtAv2FrameGeometry* geometry,
@@ -598,6 +606,23 @@ SvtAv2Error svt_av2_partition_coded_type_plan_validated(const SvtAv2FrameGeometr
     if (error != SVT_AV2_ERROR_NONE) return error;
     const uint16_t decision = decisions == NULL ? 0u :
         decisions[(size_t)(block->y / 64u) * geometry->sb_cols + block->x / 64u];
+    if (decision == SVT_AV2_BOTTOM_UNSPLIT_PLAN) {
+        /* AV2 permits NONE while the block midpoint is still visible. */
+        *partition = SVT_AV2_PARTITION_NONE;
+        return SVT_AV2_ERROR_NONE;
+    }
+    if (decision == SVT_AV2_BOTTOM_STRIP_PLAN) {
+        if (!*is_implied && block->w == 64u && block->h >= 8u)
+            *partition = block->y + block->h <= geometry->visible_height ?
+                SVT_AV2_PARTITION_NONE : SVT_AV2_PARTITION_HORZ;
+        return SVT_AV2_ERROR_NONE;
+    }
+    if (decision == SVT_AV2_BOTTOM_RECT_PLAN) {
+        if (!*is_implied && block->w == 2u * block->h && block->h >= 8u &&
+            block->x + block->w <= geometry->visible_width && block->y + block->h <= geometry->visible_height)
+            *partition = SVT_AV2_PARTITION_NONE;
+        return SVT_AV2_ERROR_NONE;
+    }
     if (svt_av2_partition_is_mixed_rect32(decision) || svt_av2_partition_is_half_rect(decision) ||
         svt_av2_partition_is_rect16(decision)) {
         static const uint32_t powers[4] = {1u,7u,49u,343u};

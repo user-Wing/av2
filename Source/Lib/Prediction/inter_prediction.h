@@ -45,7 +45,20 @@ typedef struct SvtAv2EighthPelMotionVector {
 SvtAv2Error svt_av2_inter_predict_compound(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
     uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
     SvtAv2EighthPelMotionVector mv1, int regular, uint16_t* prediction);
+SvtAv2Error svt_av2_inter_predict_compound_weighted(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
+    uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
+    SvtAv2EighthPelMotionVector mv1, int regular, int first_weight, uint16_t* prediction);
+/* Fill luma_mask on plane 0; use that same mask for U and V. */
+SvtAv2Error svt_av2_inter_predict_compound_masked(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
+    uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
+    SvtAv2EighthPelMotionVector mv1, int regular, uint8_t* luma_mask, int diff_weight, uint16_t* prediction);
+void svt_av2_inter_wedge_mask(uint8_t* mask, uint32_t w, uint32_t h, uint32_t angle,
+    uint32_t distance, uint32_t sign);
 SvtAv2Error svt_av2_inter_predict_eighth_regular(const SvtAv2FrameBuffer* reference, uint32_t plane,
+    const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv, uint16_t* prediction,
+    uint32_t prediction_stride);
+#define SVT_AV2_INTER_KERNEL_SMOOTH 2
+SvtAv2Error svt_av2_inter_predict_eighth_smooth(const SvtAv2FrameBuffer* reference, uint32_t plane,
     const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv, uint16_t* prediction,
     uint32_t prediction_stride);
 SvtAv2Error svt_av2_inter_luma_sad_eighth_regular(const SvtAv2FrameBuffer* source,

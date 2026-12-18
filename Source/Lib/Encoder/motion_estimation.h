@@ -22,11 +22,11 @@ void svt_av2_motion_temporal(const SvtAv2FrameBuffer* source, const SvtAv2FrameB
 void svt_av2_motion_downsample4(const SvtAv2FrameBuffer* frame,uint16_t* quarter);
 void svt_av2_motion_hme(const SvtAv2FrameBuffer* source,const SvtAv2FrameBuffer* reference,
     const uint16_t* quarter_source,const uint16_t* quarter_ref,const SvtAv2BlockView* block,
-    int radius, SvtAv2MotionSearchResult* result);
-/* Extend a successful integer search on high-residual blocks, within the
- * projected Q3 predictor's +/-16 pixel range. */
+    int radius, uint32_t min_sad_8bit, SvtAv2MotionSearchResult* result);
+/* Extend a successful integer search on high-residual blocks, up to 16 pixels
+ * and within the configured full-pixel radius. */
 void svt_av2_motion_extend(const SvtAv2FrameBuffer* source, const SvtAv2FrameBuffer* reference,
-    const SvtAv2BlockView* block, SvtAv2MotionSearchResult* result);
+    const SvtAv2BlockView* block, int radius, SvtAv2MotionSearchResult* result);
 SvtAv2Error svt_av2_motion_estimate(const SvtAv2FrameBuffer* source,
     const SvtAv2FrameBuffer* reference, const SvtAv2BlockView* luma_block,
     SvtAv2MotionSearchResult* result);

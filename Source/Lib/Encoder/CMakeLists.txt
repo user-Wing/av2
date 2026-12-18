@@ -18,6 +18,7 @@ add_library(svt_av2_encoder_core STATIC
     intra_frame.c
     reference_frame.c
     motion_estimation.c
+    warp_predict.c
     inter_frame.c
     transform_path.c
     rd_frame.c

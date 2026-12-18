@@ -28,6 +28,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Shared AV2 linear-model slope for CfL and BAWP. */
+int32_t svt_av2_linear_alpha_q8(int32_t numerator, uint32_t denominator);
+
 /* Maximum transform dimension this module predicts. AV2 §7.13.2.1 caps the
  * predicted region at the transform block; 64 is the largest transform side in
  * the frozen configuration. */

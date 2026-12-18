@@ -110,6 +110,7 @@ typedef struct SvtAv2EncoderContext {
     uint8_t qm_level, qm_uv_level; /* Zero UV override inherits luma. */
     uint8_t luma_compensation_scope;
     uint8_t source_cdef_scope;
+    int8_t video_cdef; /* -1: auto, 0: off, 1..15: fixed P strength. */
     uint8_t gdf_key, gdf_inter, gdf_still_quality;
     SvtAv2FrameHeaderConfig still_tools_header;
     uint32_t dual_ref_period;
@@ -119,12 +120,13 @@ typedef struct SvtAv2EncoderContext {
     uint32_t previous_motion_q8, last_clean_frame;
     uint8_t quiet_frames, held_pictures;
     uint8_t motion_q;
-    uint8_t adaptive_pyramid, pyramid_span, tree_full, motion_layers, display_all_slots, drawing_runs;
-    uint8_t drawing_cadence;
+    uint8_t adaptive_pyramid, pyramid_span, smooth_pyramid, tree_full, motion_layers, display_all_slots, drawing_runs;
+    uint8_t drawing_cadence, camera_pyramid;
     uint8_t latest_slot;
     uint32_t keyint, order_hint_bits;
     unsigned exact_holds, previous_anchor_input, repeat_anchor_input;
     uint32_t anchor_display, previous_anchor_display, slot_display[6];
+    uint8_t slot_qp[6];
     uint16_t anchor_source[SVT_AV2_ANCHOR_GRID_COUNT];
     uint64_t inter_skip_trials, inter_skip_accepts;
     uint64_t inter_fine_trials, inter_fine_accepts;

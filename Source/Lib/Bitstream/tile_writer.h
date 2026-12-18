@@ -72,10 +72,18 @@ typedef struct SvtAv2TileWriterScratch {
     size_t    precarry_cap;
 } SvtAv2TileWriterScratch;
 
+enum {
+    SVT_AV2_TX_PART_NONE,
+    SVT_AV2_TX_PART_SPLIT,
+    SVT_AV2_TX_PART_HORZ,
+    SVT_AV2_TX_PART_VERT,
+};
+
 /* M2 coding-block order: luma followed immediately by its U and V blocks.
  * Coordinates and transform dimensions are in plane samples. qcoeff is a
  * borrowed packed raster grid, min(width,32) * min(height,32) int32 values,
- * valid until this synchronous call returns. */
+ * valid until this synchronous call returns. Partitioned luma packs the
+ * smaller transforms consecutively in raster order within the same span. */
 typedef struct SvtAv2TileCoeffBlock {
     uint32_t plane, x, y, width, height;
     const int32_t* qcoeff;
@@ -89,6 +97,8 @@ typedef struct SvtAv2TileCoeffBlock {
     uint8_t cfl_explicit, cfl_alpha_idx, cfl_alpha_signs;
     uint8_t mhccp; /* UV mode14: 0=old CfL, 1..3=MHCCP shared direction+1. */
     uint8_t ist; /* Luma intra secondary transform, 0 or 1 + 3 * set + kernel. */
+    uint8_t cctx_type; /* Chroma U signals the joint rotation, zero is identity. */
+    uint8_t tx_partition; /* Luma only. Width and height still describe the coding block. */
 } SvtAv2TileCoeffBlock;
 
 /* M6 rate session. One frame, raster SB order. Trials share the actual tile
@@ -103,6 +113,8 @@ typedef struct SvtAv2TileRateSession SvtAv2TileRateSession;
 int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
                              SvtAv2TileRateSession** session);
 void svt_av2_tile_rate_free(SvtAv2TileRateSession* session);
+/* The decoder's current Q index after the last committed SB. */
+uint32_t svt_av2_tile_rate_current_qindex(const SvtAv2TileRateSession* session);
 /* Raw end bank, before frame-boundary count decay; only after all commits. */
 /* Seed a coefficient proposal from the committed start of the current SB. */
 struct SvtAv2CoeffNeighbours;
@@ -120,6 +132,13 @@ int svt_av2_tile_writer_write_video_models(const SvtAv2FrameHeaderConfig* cfg,
 int svt_av2_tile_rate_motion_predict(const SvtAv2TileRateSession* session,
     const SvtAv2BlockView* block, uint32_t rank, const SvtAv2MotionPrefix* prefix,
     int32_t* mv_x, int32_t* mv_y);
+int svt_av2_tile_rate_motion_predict_index(const SvtAv2TileRateSession* session,
+    const SvtAv2BlockView* block, uint32_t rank, uint32_t index, const SvtAv2MotionPrefix* prefix,
+    int32_t* mv_x, int32_t* mv_y);
+int svt_av2_tile_rate_camera_skip(const SvtAv2TileRateSession* session, const SvtAv2BlockView* block,
+    SvtAv2TileBlockMode* mode);
+int svt_av2_tile_rate_skip_matches(const SvtAv2TileRateSession* session, const SvtAv2BlockView* block,
+    const SvtAv2MotionPrefix* prefix, const SvtAv2TileBlockMode* mode);
 int svt_av2_tile_rate_trial(SvtAv2TileRateSession* session, size_t sb_index,
     uint16_t partition, const SvtAv2TileCoeffBlock* blocks, size_t block_count,
     const SvtAv2TileBlockMode* modes, size_t mode_count, int commit,
@@ -163,6 +182,9 @@ int svt_av2_tile_rate_prefix_finish(const SvtAv2TileRatePrefix* prefix, uint64_t
 int svt_av2_tile_rate_frame(const SvtAv2FrameHeaderConfig* cfg,
     const SvtAv2TileCoeffBlock* blocks, size_t block_count,
     const SvtAv2TileBlockMode* modes, size_t mode_count, uint64_t* rate_q12);
+int svt_av2_tile_rate_frame_models(const SvtAv2FrameHeaderConfig* cfg,
+    const SvtAv2TileCoeffBlock* blocks, size_t block_count,
+    const SvtAv2TileBlockMode* modes, size_t mode_count, uint64_t* rate_q12, struct SvtAv2EntropyModels* end);
 
 int svt_av2_tile_writer_write_closed_loop_key_coeffs(
     const SvtAv2FrameHeaderConfig* cfg, const SvtAv2TileCoeffBlock* blocks,

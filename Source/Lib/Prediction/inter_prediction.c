@@ -1,5 +1,7 @@
 #include "inter_prediction.h"
 
+#include <stdlib.h>
+
 /* Private build switch for exact timing against the unchanged scalar kernels. */
 #ifndef SVT_AV2_SHARP_SSE2
 #define SVT_AV2_SHARP_SSE2 1
@@ -225,13 +227,30 @@ static const int16_t regular_q6[16][8] = {
     {0, 0, -1, 4, 63, -3, 1, 0},
 };
 
-static SharpAxis sharp_axis(uint32_t phase, uint32_t span, int regular) {
+/* Frozen AV2 SMOOTH filters in Q6, with the narrow-axis four-tap form. */
+static const int16_t smooth_q6[16][8] = {
+    {0,0,0,64,0,0,0,0}, {0,1,14,31,17,1,0,0}, {0,0,13,31,18,2,0,0}, {0,0,11,31,20,2,0,0},
+    {0,0,10,30,21,3,0,0}, {0,0,9,29,22,4,0,0}, {0,0,8,28,23,5,0,0}, {0,-1,8,27,24,6,0,0},
+    {0,-1,7,26,26,7,-1,0}, {0,0,6,24,27,8,-1,0}, {0,0,5,23,28,8,0,0}, {0,0,4,22,29,9,0,0},
+    {0,0,3,21,30,10,0,0}, {0,0,2,20,31,11,0,0}, {0,0,2,18,31,13,0,0}, {0,0,1,17,31,14,1,0},
+};
+static const int16_t small_smooth_q6[16][4] = {
+    {0,64,0,0}, {15,31,17,1}, {13,31,18,2}, {11,31,20,2},
+    {10,30,21,3}, {9,29,22,4}, {8,28,23,5}, {7,27,24,6},
+    {6,26,26,6}, {6,24,27,7}, {5,23,28,8}, {4,22,29,9},
+    {3,21,30,10}, {2,20,31,11}, {2,18,31,13}, {1,17,31,15},
+};
+
+static SharpAxis sharp_axis(uint32_t phase, uint32_t span, int kernel) {
     static const int16_t identity = 64;
     if (phase == 0u) return (SharpAxis){&identity, 1u, 0};
     const uint32_t index = (phase - 1u) >> 1;
+    if (kernel == SVT_AV2_INTER_KERNEL_SMOOTH)
+        return span <= 4u ? (SharpAxis){small_smooth_q6[phase], 4u, -1} :
+            (SharpAxis){smooth_q6[phase], 8u, -3};
     if (span <= 4u)
         return (SharpAxis){phase & 1u ? small_regular_odd_q6[index] : small_regular_q6[index], 4u, -1};
-    if (regular) return (SharpAxis){regular_q6[phase], 8u, -3};
+    if (kernel) return (SharpAxis){regular_q6[phase], 8u, -3};
     return (SharpAxis){phase & 1u ? sharp_odd_q6[index] : sharp_q6[index], 8u, -3};
 }
 
@@ -694,12 +713,14 @@ SvtAv2Error svt_av2_inter_luma_sad_eighth_sharp(const SvtAv2FrameBuffer* source,
 
 /* Keep four fractional bits for each reference until the two predictors
  * have been combined, as required by AV2 compound convolution. */
-SvtAv2Error svt_av2_inter_predict_compound(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
+static SvtAv2Error predict_compound(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
     uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
-    SvtAv2EighthPelMotionVector mv1, int regular, uint16_t* prediction) {
+    SvtAv2EighthPelMotionVector mv1, int regular, int first_weight, uint8_t* mask,
+    int diff_weight, uint16_t* prediction) {
     if (!first || !second || !block || !prediction || plane >= 3u || !block->w || !block->h ||
         block->w > 64u || block->h > 64u || first->bit_depth != second->bit_depth ||
-        first->chroma_format != second->chroma_format) return SVT_AV2_ERROR_INVALID_PARAMETER;
+        first->chroma_format != second->chroma_format || first_weight < 0 || first_weight > 16)
+        return SVT_AV2_ERROR_INVALID_PARAMETER;
     const SvtAv2FrameBuffer* refs[2] = {first, second};
     const SvtAv2EighthPelMotionVector vectors[2] = {mv0, mv1};
     const int factor = plane && first->chroma_format == SVT_AV2_CHROMA_420 ? 1 : 2;
@@ -723,16 +744,97 @@ SvtAv2Error svt_av2_inter_predict_compound(const SvtAv2FrameBuffer* first, const
             const int32_t value = ((sum+32)>>6) - (1<<(depth+3));
             const unsigned i = y*block->w+x;
             if (!r) previous[i] = value;
-            else prediction[i] = sharp_clip((previous[i]+value+16)>>5,(1<<depth)-1);
+            else if (mask) {
+                int weight;
+                if (plane == 0u && diff_weight) {
+                    const unsigned shift = depth - 4u;
+                    const int diff = (abs(previous[i] - value) + (1 << (shift - 1u))) >> shift;
+                    weight = 38 + (diff >> 4);
+                    if (weight > 64) weight = 64;
+                    if (diff_weight == 2) weight = 64 - weight;
+                    mask[i] = (uint8_t)weight;
+                } else if (factor == 1) {
+                    const unsigned stride = 2u * block->w;
+                    const uint8_t* row = mask + 2u * y * stride + 2u * x;
+                    weight = (row[0] + row[1] + row[stride] + row[stride + 1u] + 2) >> 2;
+                } else {
+                    weight = mask[i];
+                }
+                const int32_t combined = (weight * previous[i] + (64 - weight) * value) >> 6;
+                prediction[i] = sharp_clip((combined + 8) >> 4, (1 << depth) - 1);
+            } else if (first_weight == 8) prediction[i] = sharp_clip((previous[i]+value+16)>>5,(1<<depth)-1);
+            else {
+                const int32_t combined = (first_weight * previous[i] + (16 - first_weight) * value) >> 4;
+                prediction[i] = sharp_clip((combined + 8) >> 4, (1 << depth) - 1);
+            }
         }
     }
     return SVT_AV2_ERROR_NONE;
+}
+
+SvtAv2Error svt_av2_inter_predict_compound_weighted(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
+    uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
+    SvtAv2EighthPelMotionVector mv1, int regular, int first_weight, uint16_t* prediction) {
+    return predict_compound(first, second, plane, block, mv0, mv1, regular, first_weight, NULL, 0, prediction);
+}
+
+SvtAv2Error svt_av2_inter_predict_compound_masked(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
+    uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
+    SvtAv2EighthPelMotionVector mv1, int regular, uint8_t* luma_mask, int diff_weight, uint16_t* prediction) {
+    return predict_compound(first, second, plane, block, mv0, mv1, regular, 8, luma_mask, diff_weight, prediction);
+}
+
+void svt_av2_inter_wedge_mask(uint8_t* mask, uint32_t w, uint32_t h, uint32_t angle,
+    uint32_t distance, uint32_t sign) {
+    /* AV2 smooth-boundary normals in units of four. The sharp boundary
+     * doubles the normal. Opposite directions use opposite normals. */
+    static const int8_t normals[10][2] = {
+        {4, 0}, {4, -1}, {4, -2}, {2, -2}, {2, -4},
+        {0, -4}, {-2, -4}, {-2, -2}, {-4, -2}, {-4, -1},
+    };
+    /* Both boundaries sample the AV2 sigmoid at multiples of four. */
+    static const uint8_t weight[] = {
+        32u, 32u, 36u, 36u, 40u, 40u, 44u, 44u, 48u, 48u, 48u, 52u, 52u, 52u,
+        56u, 56u, 56u, 56u, 56u, 60u, 60u, 60u, 60u, 60u, 60u, 60u, 60u, 60u, 64u,
+    };
+    const int direction = angle < 10u ? 1 : -1;
+    const int boundary = w <= 16u && h <= 16u ? 2 : 1;
+    const int dx = direction * boundary * normals[angle % 10u][0];
+    const int dy = direction * boundary * normals[angle % 10u][1];
+    const int x_offset = abs(dx) >= abs(dy);
+    const int x_shift = x_offset ? (dx < 0 ? -(int)distance : (int)distance) : 0;
+    const int y_shift = x_offset ? 0 : (dy < 0 ? -(int)distance : (int)distance);
+    const int ox = (4 + x_shift) * (int)w / 8;
+    const int oy = (4 + y_shift) * (int)h / 8;
+    const int last = (int)(sizeof(weight) / sizeof(weight[0])) - 1;
+    for (uint32_t y = 0u; y < h; ++y) {
+        const int row = (2 * ((int)y - oy) + 1) * dy;
+        for (uint32_t x = 0u; x < w; ++x) {
+            const int d = (2 * ((int)x - ox) + 1) * dx + row;
+            const int magnitude = abs(d);
+            const uint8_t alpha = weight[magnitude < last ? magnitude : last];
+            mask[y * w + x] = ((d < 0) != sign) ? 64u - alpha : alpha;
+        }
+    }
+}
+
+SvtAv2Error svt_av2_inter_predict_compound(const SvtAv2FrameBuffer* first, const SvtAv2FrameBuffer* second,
+    uint32_t plane, const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv0,
+    SvtAv2EighthPelMotionVector mv1, int regular, uint16_t* prediction) {
+    return svt_av2_inter_predict_compound_weighted(first, second, plane, block, mv0, mv1, regular, 8, prediction);
 }
 
 SvtAv2Error svt_av2_inter_predict_eighth_regular(const SvtAv2FrameBuffer* reference, uint32_t plane,
     const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv, uint16_t* prediction,
     uint32_t prediction_stride) {
     return predict_eighth_filtered(reference, plane, block, mv.mv_x, mv.mv_y, prediction, prediction_stride, NULL, 1);
+}
+
+SvtAv2Error svt_av2_inter_predict_eighth_smooth(const SvtAv2FrameBuffer* reference, uint32_t plane,
+    const SvtAv2BlockView* block, SvtAv2EighthPelMotionVector mv, uint16_t* prediction,
+    uint32_t prediction_stride) {
+    return predict_eighth_filtered(reference, plane, block, mv.mv_x, mv.mv_y, prediction, prediction_stride,
+        NULL, SVT_AV2_INTER_KERNEL_SMOOTH);
 }
 
 SvtAv2Error svt_av2_inter_luma_sad_eighth_regular(const SvtAv2FrameBuffer* source,

@@ -10,6 +10,7 @@
  * frozen scope and the file:line anchors.
  */
 #include "transform.h"
+#include "block_geometry.h"
 
 #include <string.h>
 
@@ -489,6 +490,37 @@ static const int k_adst_size16[256] = {
     17, -33, 48, -62, 73, -81, 87, -89, 88, -84, 77, -67, 55, -41, 25, -8,
 };
 
+/* The frozen AVM uses the same DDT basis for the forward and inverse passes.
+ * Only the 8- and 16-point ADST kernels are replaced. */
+static const int k_ddt_size8[64] = {
+    4, 7, 15, 33, 65, 98, 106, 80,
+    6, 14, 36, 77, 100, 45, -57, -98,
+    22, 48, 85, 88, 0, -86, -23, 82,
+    57, 94, 76, -26, -73, 34, 54, -66,
+    96, 73, -43, -69, 55, 20, -71, 53,
+    103, -17, -80, 56, 15, -66, 75, -41,
+    78, -79, 7, 56, -82, 79, -56, 26,
+    56, -96, 98, -77, 54, -33, 19, -6,
+};
+static const int k_ddt_size16[256] = {
+    12, 15, 19, 23, 30, 39, 51, 66, 78, 88, 94, 97, 93, 83, 68, 50,
+    17, 23, 30, 38, 48, 61, 76, 87, 83, 59, 19, -30, -73, -99, -99, -76,
+    37, 49, 60, 69, 75, 75, 61, 29, -18, -67, -96, -83, -28, 40, 84, 83,
+    45, 60, 69, 73, 66, 40, -8, -65, -91, -57, 21, 86, 81, 8, -69, -90,
+    47, 60, 61, 49, 19, -29, -77, -83, -16, 75, 93, 3, -92, -74, 32, 97,
+    60, 74, 64, 28, -31, -87, -82, 4, 88, 54, -55, -77, 29, 88, 3, -86,
+    64, 70, 40, -19, -79, -78, 11, 92, 28, -85, -41, 82, 39, -83, -37, 83,
+    82, 73, 3, -80, -91, 10, 94, 18, -84, -5, 80, -17, -70, 47, 55, -68,
+    89, 48, -53, -96, -5, 89, 16, -83, 12, 75, -51, -43, 81, -14, -75, 67,
+    100, 9, -99, -45, 84, 36, -81, 4, 73, -60, -17, 76, -55, -21, 81, -56,
+    92, -35, -91, 42, 71, -69, -22, 85, -60, -17, 77, -70, 11, 56, -83, 49,
+    84, -71, -46, 88, -16, -67, 79, -22, -46, 84, -68, 15, 46, -83, 82, -40,
+    69, -83, 2, 75, -78, 18, 50, -85, 81, -43, -6, 53, -81, 88, -69, 32,
+    50, -79, 47, 14, -60, 67, -37, -6, 49, -80, 98, -99, 90, -71, 48, -19,
+    51, -89, 73, -17, -45, 89, -103, 97, -83, 71, -56, 44, -31, 22, -11, 5,
+    44, -95, 124, -126, 108, -81, 54, -30, 16, -6, 1, 3, -4, 5, -3, 2,
+};
+
 static const int* adst_matrix_for(uint32_t side) {
     return side == 4u ? k_adst_size4 : side == 8u ? k_adst_size8 :
         side == 16u ? k_adst_size16 : NULL;
@@ -496,18 +528,20 @@ static const int* adst_matrix_for(uint32_t side) {
 
 /* Four independent sums reuse the source vector without assuming that the
  * frozen tuned ADST matrix is symmetric. */
-static void adst_fwd_1d(const int* src, int* dst, int shift, uint32_t size, uint32_t flipped) {
+static void adst_fwd_1d(const int* src, int* dst, int shift, uint32_t size, uint32_t flipped, int ddt) {
     const int* matrix = adst_matrix_for(size);
+    const int use_ddt = ddt && size >= 8u;
+    const int step = use_ddt && flipped ? -1 : 1;
+    if (step < 0) src += size - 1u;
+    if (use_ddt) matrix = size == 8u ? k_ddt_size8 : k_ddt_size16;
 #if M6_FLIP_TX
-    if (flipped) matrix=size==4u?k_fdst_size4:size==8u?k_fdst_size8:k_fdst_size16;
-#else
-    (void)flipped;
+    else if (flipped) matrix=size==4u?k_fdst_size4:size==8u?k_fdst_size8:k_fdst_size16;
 #endif
     for (uint32_t out = 0u; out < size; out += 4u) {
         const int* row = matrix + out * size;
         int64_t a = 0, b = 0, c = 0, d = 0;
         for (uint32_t k = 0u; k < size; ++k) {
-            const int64_t value = src[k];
+            const int64_t value = src[(int)k * step];
             a += row[k] * value;
             b += row[size + k] * value;
             c += row[2u * size + k] * value;
@@ -520,12 +554,13 @@ static void adst_fwd_1d(const int* src, int* dst, int shift, uint32_t size, uint
     }
 }
 
-static void adst_inv_1d(const int* src, int* dst, int shift, uint32_t size, int lo, int hi, uint32_t flipped) {
+static void adst_inv_1d(const int* src, int* dst, int shift, uint32_t size, int lo, int hi,
+    uint32_t flipped, int ddt) {
     const int* matrix = adst_matrix_for(size);
+    const int use_ddt = ddt && size >= 8u;
+    if (use_ddt) matrix = size == 8u ? k_ddt_size8 : k_ddt_size16;
 #if M6_FLIP_TX
-    if (flipped) matrix=size==4u?k_fdst_size4:size==8u?k_fdst_size8:k_fdst_size16;
-#else
-    (void)flipped;
+    else if (flipped) matrix=size==4u?k_fdst_size4:size==8u?k_fdst_size8:k_fdst_size16;
 #endif
     for (uint32_t out = 0u; out < size; out += 4u) {
         int64_t a = 0, b = 0, c = 0, d = 0;
@@ -538,25 +573,81 @@ static void adst_inv_1d(const int* src, int* dst, int shift, uint32_t size, int 
         const int64_t sums[4] = {a, b, c, d};
         for (uint32_t k = 0u; k < 4u; ++k) {
             const int value = svt_av2_tx_round_shift(sums[k], shift);
-            dst[out + k] = value < lo ? lo : value > hi ? hi : value;
+            const uint32_t position = use_ddt && flipped ? size - 1u - out - k : out + k;
+            dst[position] = value < lo ? lo : value > hi ? hi : value;
         }
     }
 }
 
-/* These primary transforms retain TX_CLASS_2D and the existing raster scan. */
+static int idtx_scale(uint32_t side) {
+    switch (side) {
+    case 4u: return 128;
+    case 8u: return 181;
+    case 16u: return 256;
+    case 32u: return 362;
+    default: return 0;
+    }
+}
+
+/* Kernels on each axis, indexed by the AV2 primary TX type. */
+enum { AXIS_DCT, AXIS_ADST, AXIS_FLIPADST, AXIS_IDENTITY };
+static const uint8_t vertical_type[] = {0,1,0,1,2,0,2,1,2,3,0,3,1,3,2,3};
+static const uint8_t horizontal_type[] = {0,0,1,1,0,2,2,2,1,3,3,0,3,1,3,2};
+
+static void primary_fwd_1d(const int* in, int* out, int shift, uint32_t size, uint32_t type, int ddt) {
+    if (type == AXIS_DCT) svt_av2_tx_fwd_1d(in, out, shift, size, 1u);
+    else if (type == AXIS_IDENTITY) {
+        const int scale = idtx_scale(size);
+        for (uint32_t i = 0u; i < size; ++i)
+            out[i] = svt_av2_tx_round_shift((int64_t)in[i] * scale, shift);
+    } else adst_fwd_1d(in, out, shift, size, type == AXIS_FLIPADST, ddt);
+}
+
+static void primary_inv_1d(const int* in, int* out, int shift, uint32_t size, uint32_t type,
+    int lo, int hi, int ddt) {
+    if (type == AXIS_DCT) svt_av2_tx_inv_1d(in, out, shift, size, 1u, lo, hi);
+    else if (type == AXIS_IDENTITY) {
+        const int scale = idtx_scale(size);
+        for (uint32_t i = 0u; i < size; ++i) {
+            const int value = svt_av2_tx_round_shift((int64_t)in[i] * scale, shift);
+            out[i] = value < lo ? lo : value > hi ? hi : value;
+        }
+    } else adst_inv_1d(in, out, shift, size, lo, hi, type == AXIS_FLIPADST, ddt);
+}
+
 SvtAv2TransformStatus svt_av2_fwd_transform_type_bd(const int16_t* residual,
     int32_t* coeff, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t tx_type) {
+    const int ddt = (tx_type & SVT_AV2_TX_INTER_DDT_FLAG) != 0u;
+    tx_type &= ~SVT_AV2_TX_INTER_DDT_FLAG;
     if (tx_type == 0u) return svt_av2_fwd_transform_bd(residual, coeff, width, height, bit_depth);
     if (residual == NULL || coeff == NULL) return SVT_AV2_TX_ERR_NULL;
-    const int small_rect = (width == 8u && height == 16u) || (width == 16u && height == 8u);
-    if (tx_type < 1u || tx_type > (M6_FLIP_TX ? 8u : 3u) || (width != height && !small_rect) ||
-        adst_matrix_for(width) == NULL || adst_matrix_for(height) == NULL ||
+    if (tx_type == SVT_AV2_TX_IDTX) {
+        const int scale = idtx_scale(width);
+        if (!scale || width != height || (bit_depth != 8u && bit_depth != 10u))
+            return SVT_AV2_TX_ERR_UNSUPPORTED;
+        int first, second;
+        svt_av2_tx_fwd_shifts(width, height, &first, &second);
+        const int max_sample = (1 << bit_depth) - 1;
+        for (uint32_t i = 0u; i < width * height; ++i) {
+            if (residual[i] < -max_sample || residual[i] > max_sample) return SVT_AV2_TX_ERR_RANGE;
+            const int column = svt_av2_tx_round_shift((int64_t)residual[i] * scale, first);
+            coeff[i] = svt_av2_tx_round_shift((int64_t)column * scale, second);
+        }
+        return SVT_AV2_TX_OK;
+    }
+    const int rect = (width == 8u && height == 16u) || (width == 16u && height == 8u) ||
+        (width == 16u && height == 32u) || (width == 32u && height == 16u);
+    if (tx_type > (M6_FLIP_TX ? SVT_AV2_TX_H_FLIPADST : SVT_AV2_TX_H_ADST) ||
+        (!M6_FLIP_TX && tx_type > 3u && tx_type < SVT_AV2_TX_IDTX) ||
+        (rect && tx_type > SVT_AV2_TX_IDTX &&
+            !((width == 32u && tx_type == SVT_AV2_TX_H_DCT) || (height == 32u && tx_type == SVT_AV2_TX_V_DCT))) ||
+        (!rect && (width != height || adst_matrix_for(width) == NULL)) ||
         (bit_depth != 8u && bit_depth != 10u)) return SVT_AV2_TX_ERR_UNSUPPORTED;
-    static const uint8_t vertical_type[9]={0,1,0,1,2,0,2,1,2};
-    static const uint8_t horizontal_type[9]={0,0,1,1,0,2,2,2,1};
     const uint32_t vertical=vertical_type[tx_type],horizontal=horizontal_type[tx_type];
+    if ((width == 32u && horizontal) || (height == 32u && vertical))
+        return SVT_AV2_TX_ERR_UNSUPPORTED;
     const int maximum = (int)((1u << bit_depth) - 1u);
-    int tmp[256], vector[16];
+    int tmp[512], vector[32];
     int first, second;
     svt_av2_tx_fwd_shifts(width, height, &first, &second);
     for (uint32_t y = 0u; y < height; ++y)
@@ -565,15 +656,13 @@ SvtAv2TransformStatus svt_av2_fwd_transform_type_bd(const int16_t* residual,
                 return SVT_AV2_TX_ERR_RANGE;
     for (uint32_t x = 0u; x < width; ++x) {
         for (uint32_t y = 0u; y < height; ++y) vector[y] = residual[y * width + x];
-        if (vertical == 0u) svt_av2_tx_fwd_1d(vector, tmp + x * height, first, height, 1u);
-        else adst_fwd_1d(vector, tmp + x * height, first, height, vertical==2u);
+        primary_fwd_1d(vector, tmp + x * height, first, height, vertical, ddt);
     }
     for (uint32_t fy = 0u; fy < height; ++fy) {
         for (uint32_t x = 0u; x < width; ++x) vector[x] = tmp[x * height + fy];
-        if (horizontal == 0u) svt_av2_tx_fwd_1d(vector, coeff + fy * width, second, width, 1u);
-        else adst_fwd_1d(vector, coeff + fy * width, second, width, horizontal==2u);
+        primary_fwd_1d(vector, coeff + fy * width, second, width, horizontal, ddt);
     }
-    if (small_rect)
+    if (rect)
         for (uint32_t i = 0u; i < width * height; ++i)
             coeff[i] = svt_av2_tx_round_shift((int64_t)coeff[i] * SVT_AV2_TX_NEW_SQRT2,
                 SVT_AV2_TX_SQRT2_BITS);
@@ -582,33 +671,55 @@ SvtAv2TransformStatus svt_av2_fwd_transform_type_bd(const int16_t* residual,
 
 SvtAv2TransformStatus svt_av2_inv_transform_type_bd(const int32_t* dqcoeff,
     int16_t* residual, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t tx_type) {
+    const int ddt = (tx_type & SVT_AV2_TX_INTER_DDT_FLAG) != 0u;
+    tx_type &= ~SVT_AV2_TX_INTER_DDT_FLAG;
     if (tx_type == 0u) return svt_av2_inv_transform_bd(dqcoeff, residual, width, height, bit_depth);
     if (dqcoeff == NULL || residual == NULL) return SVT_AV2_TX_ERR_NULL;
-    const int small_rect = (width == 8u && height == 16u) || (width == 16u && height == 8u);
-    if (tx_type < 1u || tx_type > (M6_FLIP_TX ? 8u : 3u) || (width != height && !small_rect) ||
-        adst_matrix_for(width) == NULL || adst_matrix_for(height) == NULL ||
+    if (tx_type == SVT_AV2_TX_IDTX) {
+        const int scale = idtx_scale(width);
+        if (!scale || width != height || (bit_depth != 8u && bit_depth != 10u))
+            return SVT_AV2_TX_ERR_UNSUPPORTED;
+        int first, second;
+        svt_av2_tx_inv_shifts(width, height, &first, &second);
+        const int limit = 1 << (bit_depth + 7u);
+        const int sample_limit = 1 << bit_depth;
+        for (uint32_t i = 0u; i < width * height; ++i) {
+            const int input = dqcoeff[i] < -limit ? -limit : dqcoeff[i] >= limit ? limit - 1 : dqcoeff[i];
+            int row = svt_av2_tx_round_shift((int64_t)input * scale, first);
+            row = row < -limit ? -limit : row >= limit ? limit - 1 : row;
+            const int output = svt_av2_tx_round_shift((int64_t)row * scale, second);
+            residual[i] = (int16_t)(output < -sample_limit ? -sample_limit :
+                output >= sample_limit ? sample_limit - 1 : output);
+        }
+        return SVT_AV2_TX_OK;
+    }
+    const int rect = (width == 8u && height == 16u) || (width == 16u && height == 8u) ||
+        (width == 16u && height == 32u) || (width == 32u && height == 16u);
+    if (tx_type > (M6_FLIP_TX ? SVT_AV2_TX_H_FLIPADST : SVT_AV2_TX_H_ADST) ||
+        (!M6_FLIP_TX && tx_type > 3u && tx_type < SVT_AV2_TX_IDTX) ||
+        (rect && tx_type > SVT_AV2_TX_IDTX &&
+            !((width == 32u && tx_type == SVT_AV2_TX_H_DCT) || (height == 32u && tx_type == SVT_AV2_TX_V_DCT))) ||
+        (!rect && (width != height || adst_matrix_for(width) == NULL)) ||
         (bit_depth != 8u && bit_depth != 10u)) return SVT_AV2_TX_ERR_UNSUPPORTED;
-    static const uint8_t vertical_type[9]={0,1,0,1,2,0,2,1,2};
-    static const uint8_t horizontal_type[9]={0,0,1,1,0,2,2,2,1};
     const uint32_t vertical=vertical_type[tx_type],horizontal=horizontal_type[tx_type];
+    if ((width == 32u && horizontal) || (height == 32u && vertical))
+        return SVT_AV2_TX_ERR_UNSUPPORTED;
     const int lo = -(1 << (bit_depth + 7u)), hi = (1 << (bit_depth + 7u)) - 1;
-    int block[256], tmp[256], vector[16];
+    int block[512], tmp[512], vector[32];
     int first, second;
     svt_av2_tx_inv_shifts(width, height, &first, &second);
     for (uint32_t i = 0u; i < width * height; ++i) {
-        const int v = small_rect ? svt_av2_tx_round_shift((int64_t)dqcoeff[i] * SVT_AV2_TX_NEW_INV_SQRT2,
+        const int v = rect ? svt_av2_tx_round_shift((int64_t)dqcoeff[i] * SVT_AV2_TX_NEW_INV_SQRT2,
             SVT_AV2_TX_SQRT2_BITS) : dqcoeff[i];
         block[i] = v < lo ? lo : v > hi ? hi : v;
     }
     for (uint32_t y = 0u; y < height; ++y) {
-        if (horizontal == 0u) svt_av2_tx_inv_1d(block + y * width, vector, first, width, 1u, lo, hi);
-        else adst_inv_1d(block + y * width, vector, first, width, lo, hi, horizontal==2u);
+        primary_inv_1d(block + y * width, vector, first, width, horizontal, lo, hi, ddt);
         for (uint32_t x = 0u; x < width; ++x) tmp[x * height + y] = vector[x];
     }
     const int out_lo = -(1 << bit_depth), out_hi = (1 << bit_depth) - 1;
     for (uint32_t x = 0u; x < width; ++x) {
-        if (vertical == 0u) svt_av2_tx_inv_1d(tmp + x * height, vector, second, height, 1u, out_lo, out_hi);
-        else adst_inv_1d(tmp + x * height, vector, second, height, out_lo, out_hi, vertical==2u);
+        primary_inv_1d(tmp + x * height, vector, second, height, vertical, out_lo, out_hi, ddt);
         for (uint32_t y = 0u; y < height; ++y) residual[y * width + x] = (int16_t)vector[y];
     }
     return SVT_AV2_TX_OK;

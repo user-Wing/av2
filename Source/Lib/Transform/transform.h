@@ -254,6 +254,7 @@ SvtAv2TransformStatus svt_av2_inv_transform_bd(const int32_t* dqcoeff, int16_t* 
 /* Single-picture primary subset: 0 DCT_DCT, 1 ADST_DCT, 2 DCT_ADST,
  * 3 tuned ADST_ADST.
  * Type 3 supports only square 4/8/16; no AV1 kernels, DDT or IST. */
+#define SVT_AV2_TX_INTER_DDT_FLAG (1u << 8u)
 SvtAv2TransformStatus svt_av2_fwd_transform_type_bd(const int16_t* residual,
     int32_t* coeff, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t tx_type);
 SvtAv2TransformStatus svt_av2_inv_transform_type_bd(const int32_t* dqcoeff,

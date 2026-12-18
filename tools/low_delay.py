@@ -92,11 +92,6 @@ def joint_motion(encoder, source, output, qp, frames=None, recon=None):
         "--key-qp", str(max(1, qp - 40)), "--anchor-qp", str(max(1, qp - 20)),
         "--dual-ref-cadence", "adaptive", "--rd-lambda", "avm-ai150",
     ]
-    # M6.13: allow sweeping --rd-lambda-scale without touching the profile.
-    # Unset keeps the historical command byte-identical.
-    _lam_scale = os.environ.get("M6_RD_LAMBDA_SCALE")
-    if _lam_scale:
-        command.extend(["--rd-lambda-scale", str(int(_lam_scale))])
     if frames is not None:
         command.extend(["--frames", str(frames)])
     if recon is not None:
@@ -128,15 +123,6 @@ def video_profile(profile, encoder, source, output, qp, frames=None, recon=None,
         command.extend(["--keyint", str(keyint)])
     if scd is not None:
         command.extend(["--scd", str(scd)])
-    # M6.13: QP overrides are applied LAST so the profile's own adjustments
-    # (e.g. pyramid16 sets --key-qp to qp-40) cannot silently undo them.
-    # Unset keeps the historical command byte-identical.
-    _key_off = os.environ.get("M6_KEY_QP_OFFSET")
-    if _key_off:
-        command[command.index("--key-qp") + 1] = str(max(1, qp + int(_key_off)))
-    _anchor_off = os.environ.get("M6_ANCHOR_QP_OFFSET")
-    if _anchor_off:
-        command[command.index("--anchor-qp") + 1] = str(max(1, qp + int(_anchor_off)))
     return command, settings
 
 

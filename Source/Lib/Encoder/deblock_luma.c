@@ -315,9 +315,13 @@ static void db_filter_sb(uint16_t* pixels,uint32_t w,uint32_t h,
                 const uint32_t prev=map[(size_t)((y-(mode==2u?4u:0u))/4u)*cols+
                     (x-(mode==1u?4u:0u))/4u];
                 const SvtAv2TileCoeffBlock* b=blocks+cur;const SvtAv2TileCoeffBlock* a=blocks+prev;
-                if (cur==prev || (mode==1u?b->x!=x:b->y!=y)) continue;
                 uint32_t current=mode==1u?b->width:b->height;
-                const uint32_t previous=mode==1u?a->width:a->height;
+                uint32_t previous=mode==1u?a->width:a->height;
+                const uint32_t unsplit = mode==1u ? SVT_AV2_TX_PART_HORZ : SVT_AV2_TX_PART_VERT;
+                current >>= b->tx_partition && b->tx_partition != unsplit;
+                previous >>= a->tx_partition && a->tx_partition != unsplit;
+                const uint32_t offset = mode==1u ? x-b->x : y-b->y;
+                if (offset && (!b->tx_partition || offset % current)) continue;
                 const uint32_t available=mode==1u?w-x:h-y;
                 if (available<16u) current=AVMMIN(current,16u);
                 const uint32_t minimum=AVMMIN(current,previous);

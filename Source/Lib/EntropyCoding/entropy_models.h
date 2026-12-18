@@ -20,4 +20,7 @@ int svt_av2_entropy_model_update(uint16_t* cdf, uint32_t nsyms, uint32_t symbol)
 /* Explicit semantic ID, with the frozen forward row retained for off mode. */
 int svt_av2_entropy_encode_model(SvtAv2EntropyEncoder* enc, uint32_t model,
     const uint16_t* frozen_cdf, uint32_t nsyms, uint32_t symbol);
+/* Use the generated defaults in the static path and the live model otherwise. */
+int svt_av2_entropy_encode_default_model(SvtAv2EntropyEncoder* enc, uint32_t qctx,
+    uint32_t model, uint32_t nsyms, uint32_t symbol);
 #endif

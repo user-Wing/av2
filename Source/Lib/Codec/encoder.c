@@ -43,6 +43,8 @@
 #include "motion_two_ref_mvp.h"
 #include "rd_frame.h"
 #include "motion_estimation.h"
+#include "warp_predict.h"
+#include "temporal_mvp.h"
 #include "deblock_luma.h"
 #include "cdef_luma.h"
 #include "gdf_luma.h"
@@ -60,6 +62,17 @@
 
 #define SVT_AV2_CONTEXT_MAGIC 0x53564132u /* "SVA2" */
 
+#define CCSO_AUTO_UNITS (64u * 34u)
+
+enum SvtAv2VideoTmvpMode { VIDEO_TMVP_SIGNAL = 1, VIDEO_TMVP_FULL, VIDEO_TMVP_REDUCED };
+typedef struct SvtAv2VideoTmvp {
+    TemporalMvpFrame slots[6];
+    TemporalMvpField field;
+    unsigned valid_slots;
+    enum SvtAv2VideoTmvpMode mode;
+    int trace;
+} SvtAv2VideoTmvp;
+
 /* Freeze the physical map and refresh decision before encoding, so RD and
  * the formal writer see the same logical references and expanded distances. */
 typedef struct SvtAv2VideoCdfState {
@@ -67,7 +80,10 @@ typedef struct SvtAv2VideoCdfState {
     SvtAv2EntropyModels slots[6]; /* Decayed, committed banks for the physical DPB. */
     SvtAv2EntropyModels rd_end, writer_end; /* Detached raw banks for exact comparison. */
     SvtAv2FrameHeaderConfig frame_header;
+    SvtAv2Ccso64Plan ccso_plan;
+    uint8_t ccso_flags[CCSO_AUTO_UNITS][2];
     SvtAv2MotionField motion_field;
+    SvtAv2VideoTmvp* tmvp;
     uint16_t* video_qindex;
     size_t video_qindex_count;
     int use_motion_field;
@@ -85,6 +101,8 @@ typedef struct SvtAv2PictureReference {
     uint32_t slot_mask, rotate_anchor;
     uint32_t secondary_slot, refresh_slot, paired_role;
     uint32_t ref_distance[2]; /* Populated only with a distinct [LAST, LONG]. */
+    SvtAv2GlobalMotion global_motion;
+    SvtAv2GlobalMotion projected_motion[2];
 } SvtAv2PictureReference;
 
 typedef struct SvtAv2AnchorProbe {
@@ -272,6 +290,13 @@ SvtAv2Error svt_av2_config_validate(const SvtAv2EncoderConfig* config) {
 
 /* --- pipeline buffers (T013) ---------------------------------------------- */
 
+static void clear_video_tmvp(SvtAv2VideoTmvp* tmvp) {
+    if (!tmvp) return;
+    for (unsigned slot = 0; slot < 6u; ++slot) temporal_mvp_frame_destroy(&tmvp->slots[slot]);
+    temporal_mvp_field_destroy(&tmvp->field);
+    tmvp->valid_slots = 0u;
+}
+
 void svt_av2_context_release_pipeline(SvtAv2EncoderContext* context) {
     if (context == NULL) {
         return;
@@ -290,7 +315,7 @@ void svt_av2_context_release_pipeline(SvtAv2EncoderContext* context) {
     context->latest_slot = 0u;
     context->anchor_display = context->previous_anchor_display = 0u;
     memset(context->slot_display,0,sizeof(context->slot_display));
-    context->pyramid_span = context->tree_full = 0u;
+    context->pyramid_span = context->tree_full = context->camera_pyramid = 0u;
     context->held_pictures = 0u;
     context->previous_motion_q8 = UINT32_MAX;
     context->quiet_frames = 0u;
@@ -300,7 +325,11 @@ void svt_av2_context_release_pipeline(SvtAv2EncoderContext* context) {
     svt_av2_reference_release(&context->long_reference);
     if (context->video_cdf && context->motion_q == 20u)
         for (unsigned i = 0; i < 4; ++i) svt_av2_reference_release(&context->video_cdf->extra_ref[i]);
-    if (context->video_cdf) free(context->video_cdf->video_qindex);
+    if (context->video_cdf) {
+        clear_video_tmvp(context->video_cdf->tmvp);
+        free(context->video_cdf->tmvp);
+        free(context->video_cdf->video_qindex);
+    }
     free(context->video_cdf);
     context->video_cdf = NULL;
     free(context->picture_weights); context->picture_weights = NULL;
@@ -756,8 +785,7 @@ SvtAv2Error svt_av2_enc_init(SvtAv2Handle handle) {
          context->config.motion_optimization != 5u || context->config.rd_mode != 2u ||
          context->config.partition_selection > 1u || context->inter_ref_period != 1u)))
         return SVT_AV2_ERROR_INVALID_PARAMETER;
-    if ((context->dual_ref_policy == 3u && context->inter_skip_search) ||
-        (context->dual_ref_cadence && (context->dual_ref_policy != 3u || context->dual_ref_period != 4u)))
+    if (context->dual_ref_cadence && (context->dual_ref_policy != 3u || context->dual_ref_period != 4u))
         return SVT_AV2_ERROR_INVALID_PARAMETER;
     if (context->video_key_qp && (context->config.still_picture ||
         context->config.prediction_structure != SVT_AV2_PRED_LOW_DELAY_P))
@@ -765,9 +793,9 @@ SvtAv2Error svt_av2_enc_init(SvtAv2Handle handle) {
     if (context->inter_fine && (context->config.prediction_structure != SVT_AV2_PRED_LOW_DELAY_P ||
         context->config.still_picture || context->config.rd_mode != 2u ||
         context->config.motion_optimization != 5u || context->config.partition_selection != 1u ||
-        context->config.intra_mode_selection > 1u || context->inter_skip_search))
+        context->config.intra_mode_selection > 1u))
         return SVT_AV2_ERROR_INVALID_PARAMETER;
-    if ((context->inter_tail || context->inter_near) && (context->config.still_picture || context->inter_skip_search ||
+    if ((context->inter_tail || context->inter_near) && (context->config.still_picture ||
         context->config.prediction_structure != SVT_AV2_PRED_LOW_DELAY_P || context->config.rd_mode != 2u ||
         context->config.motion_optimization != 5u || context->config.partition_selection > 1u ||
         context->config.intra_mode_selection > 1u || context->config.coeff_optimization ||
@@ -813,7 +841,7 @@ SvtAv2Error svt_av2_enc_init(SvtAv2Handle handle) {
         !strcmp(cfl,"key") || !strcmp(cfl,"all"));
     if (cfl_seq && (!context->cdf_inherit || context->config.bit_depth != SVT_AV2_BIT_DEPTH_10 ||
         context->config.chroma_format != SVT_AV2_CHROMA_420 || context->config.intra_mode_selection != 1u ||
-        context->config.transform_selection || context->config.coeff_optimization || context->inter_skip_search))
+        context->config.transform_selection || context->config.coeff_optimization))
         return SVT_AV2_ERROR_INVALID_PARAMETER;
 #endif
     const char* ist = getenv("SVT_AV2_INTRA_IST");
@@ -877,7 +905,8 @@ SvtAv2Error svt_av2_enc_init(SvtAv2Handle handle) {
         (!context->config.still_picture && !context->cdf_inherit)))
         return SVT_AV2_ERROR_INVALID_PARAMETER;
     const char* motion_q = getenv("SVT_AV2_MOTION_Q");
-    const int full_window = motion_q && !strcmp(motion_q,"pyramid-window");
+    const int smooth_window = motion_q && !strcmp(motion_q, "pyramid-smooth");
+    const int full_window = smooth_window || (motion_q && !strcmp(motion_q,"pyramid-window"));
     const int motion_layers = motion_q && !strcmp(motion_q, "pyramid-motion");
     const int drawing_cadence = motion_q && (!strcmp(motion_q, "drawing-rd") || !strcmp(motion_q, "filtered-drawing"));
     const int adaptive_q = motion_q && !strcmp(motion_q, "adaptive") ? 1 :
@@ -919,6 +948,7 @@ SvtAv2Error svt_av2_enc_init(SvtAv2Handle handle) {
     context->drawing_runs = adaptive_q == 20 && runs && !strcmp(runs,"cadence");
     context->display_all_slots = adaptive_q == 20 && display_refs && !strcmp(display_refs,"all");
     context->motion_layers = (uint8_t)motion_layers;
+    context->smooth_pyramid = (uint8_t)smooth_window;
     context->adaptive_pyramid = full_window ? 4u : motion_q && !strcmp(motion_q, "pyramid16") ? 3u :
         (motion_layers || (motion_q && (!strcmp(motion_q, "pyramid-tail") || !strcmp(motion_q, "pyramid-compound")))) ? 2u :
         motion_q && !strcmp(motion_q, "pyramid8-rd");
@@ -942,12 +972,29 @@ SvtAv2Error svt_av2_enc_init(SvtAv2Handle handle) {
     context->source_cdef_scope = source_cdef && !strcmp(source_cdef, "all") ? 3u :
         source_cdef && !strcmp(source_cdef, "key") ? 1u :
         source_cdef && !strcmp(source_cdef, "p") ? 2u : 0u;
+    const char* video_cdef = getenv("SVT_AV2_VIDEO_CDEF");
+    const long cdef_strength = video_cdef ? strtol(video_cdef, NULL, 10) : 0;
+    context->video_cdef = video_cdef && !strcmp(video_cdef, "auto") ? -1 :
+        video_cdef && !strcmp(video_cdef, "auto-rows2") ? -2 :
+        video_cdef && !strcmp(video_cdef, "auto-rows4") ? -4 :
+        cdef_strength >= -1 && cdef_strength <= 15 ? (int8_t)cdef_strength : 0;
     if (context->cdf_inherit) {
         SvtAv2VideoCdfState* cdf = (SvtAv2VideoCdfState*)malloc(sizeof(*cdf));
         if (cdf == NULL) return SVT_AV2_ERROR_OUT_OF_MEMORY;
         const char* field = getenv("SVT_AV2_TEMPORAL_ME");
         cdf->use_motion_field = context->dual_ref_policy == 3u && field && !strcmp(field, "1");
         if (cdf->use_motion_field) memset(&cdf->motion_field, 0, sizeof(cdf->motion_field));
+        cdf->tmvp = NULL;
+        const char* tmvp = getenv("SVT_AV2_VIDEO_TMVP");
+        if (tmvp && context->motion_q == 20u && context->config.motion_optimization == 5u &&
+            (!strcmp(tmvp, "signal") || !strcmp(tmvp, "full") || !strcmp(tmvp, "reduced"))) {
+            cdf->tmvp = (SvtAv2VideoTmvp*)calloc(1, sizeof(*cdf->tmvp));
+            if (!cdf->tmvp) { free(cdf); return SVT_AV2_ERROR_OUT_OF_MEMORY; }
+            cdf->tmvp->mode = !strcmp(tmvp, "signal") ? VIDEO_TMVP_SIGNAL :
+                !strcmp(tmvp, "reduced") ? VIDEO_TMVP_REDUCED : VIDEO_TMVP_FULL;
+            const char* trace = getenv("SVT_AV2_VIDEO_TMVP_TRACE");
+            cdf->tmvp->trace = trace && !strcmp(trace, "1");
+        }
         cdf->video_qindex = NULL;
         cdf->video_qindex_count = 0;
         memset(cdf->extra_ref, 0, sizeof(cdf->extra_ref));
@@ -1252,6 +1299,7 @@ SvtAv2Error svt_av2_enc_send_picture(SvtAv2Handle handle, const void* picture) {
         context->reference.valid = context->long_reference.valid = 0;
         context->anchor_display = context->previous_anchor_display = 0u;
         memset(context->slot_display,0,sizeof(context->slot_display));
+        memset(context->slot_qp, 0, sizeof(context->slot_qp));
         context->latest_slot = context->held_pictures = context->tree_full = 0u;
         context->anchor_source_valid = 0u;
         for (unsigned i = 0; i < 6; ++i) context->video_cdf->slot_frame[i] = -1;
@@ -1259,6 +1307,7 @@ SvtAv2Error svt_av2_enc_send_picture(SvtAv2Handle handle, const void* picture) {
             for (unsigned i = 0; i < 4; ++i) context->video_cdf->extra_ref[i].valid = 0;
         if (context->video_cdf->use_motion_field)
             memset(&context->video_cdf->motion_field, 0, sizeof(context->video_cdf->motion_field));
+        clear_video_tmvp(context->video_cdf->tmvp);
     }
     free(context->picture_weights);
     context->picture_weights = NULL;
@@ -1309,7 +1358,6 @@ SvtAv2Error svt_av2_enc_send_picture_weighted(SvtAv2Handle handle, const SvtAv2P
  * nothing to do; a real failure is returned and latched in fatal_error. */
 
 /* Private experiment: unchanged r25 RD, then one bounded BO4 packet proposal. */
-#define CCSO_AUTO_UNITS (64u * 34u)
 typedef struct CcsoAuto {
     uint64_t table[CCSO_AUTO_UNITS][2][4][3],raw[3],post[3],flag_rate[2],estimate;
     uint8_t map[CCSO_AUTO_UNITS][2],best_flags[2][CCSO_AUTO_UNITS];
@@ -1424,6 +1472,60 @@ static SvtAv2Error ccso_auto_prepare(SvtAv2EncoderContext* c,CcsoAuto** output,i
 fail:
     free(w);return error;
 }
+static int video_ccso_enabled(const char* mode) {
+    return mode && (!strcmp(mode, "signal") || !strcmp(mode, "u") || !strcmp(mode, "v") ||
+        !strcmp(mode, "uv") || !strcmp(mode, "uv-ref") || !strcmp(mode, "force-uv"));
+}
+
+static int video_frame_refreshes(const SvtAv2FrameHeaderConfig* h) {
+    return h->dual_ref ? h->refresh_mask != 0u : !h->retain_reference;
+}
+
+static SvtAv2Error video_ccso_select(SvtAv2EncoderContext* c, const char* mode) {
+    SvtAv2VideoCdfState* cdf = c->video_cdf;
+    SvtAv2FrameHeaderConfig* h = &cdf->frame_header;
+    if (!strcmp(mode, "signal") || (!strcmp(mode, "uv-ref") && !video_frame_refreshes(h)))
+        return SVT_AV2_ERROR_NONE;
+    SvtAv2Ccso64Plan* plan = &cdf->ccso_plan;
+    memset(plan, 0, sizeof(*plan));
+    plan->unit_count = (size_t)((h->frame_width + 63u) / 64u) * ((h->frame_height + 63u) / 64u);
+    plan->unit_flags = (const uint8_t (*)[2])cdf->ccso_flags;
+    if (!strcmp(mode, "force-uv")) {
+        plan->enabled[0] = plan->enabled[1] = 1u;
+        ccso_auto_lut(16u, plan->offset[0]);
+        ccso_auto_lut(32u, plan->offset[1]);
+        for (size_t u = 0u; u < plan->unit_count; ++u) {
+            cdf->ccso_flags[u][0] = u % 3u != 1u;
+            cdf->ccso_flags[u][1] = u % 3u != 2u;
+        }
+    } else {
+        CcsoAuto* search;
+        SvtAv2Error error = ccso_auto_prepare(c, &search, 0, 0u, 0, 0, 0u);
+        if (error) return error;
+        const uint32_t allowed = !strcmp(mode, "u") ? 1u : !strcmp(mode, "v") ? 2u : 3u;
+        ccso_auto_subset(search, search->mask & allowed);
+        memcpy(cdf->ccso_flags, search->map, plan->unit_count * sizeof(cdf->ccso_flags[0]));
+        *plan = search->plan;
+        plan->unit_flags = (const uint8_t (*)[2])cdf->ccso_flags;
+        free(search);
+    }
+    if (plan->enabled[0] || plan->enabled[1]) {
+        h->ccso64 = plan;
+        SvtAv2EntropyModels replay;
+        uint64_t rate;
+        if (svt_av2_tile_rate_frame_models(h, c->coded_blocks, c->coded_block_count,
+                c->coded_modes, c->coded_block_count / 3u, &rate, &replay) ||
+            memcmp(replay.cdf, cdf->rd_end.cdf, sizeof(replay.cdf[0]) * SVT_AV2_MODEL_VIDEO_CCSO))
+            return SVT_AV2_ERROR_INVALID_STATE;
+        cdf->rd_end = replay;
+        /* BO4 only writes U/V and reads deblocked Y. Luma CDEF can follow
+         * without an additional copy of the deblocked guide. */
+        svt_av2_ccso64_apply(plan, &c->recon);
+    }
+    fprintf(stderr, "P_CCSO hint=%u planes=%u,%u\n", h->order_hint, plan->enabled[0], plan->enabled[1]);
+    return SVT_AV2_ERROR_NONE;
+}
+
 static SvtAv2Error ccso_auto_packet(SvtAv2EncoderContext* c,CcsoAuto* w,int on,size_t* bytes) {
     size_t capacity=svt_av2_tile_writer_max_payload_bytes(c->frame_width,c->frame_height)+256u;
     if (capacity<4096u) capacity=4096u;
@@ -1460,13 +1562,109 @@ static void pc_wiener_skip_map(uint8_t* skip,const SvtAv2TileCoeffBlock* blocks,
     for (size_t i=0u;i<count;++i) {
         const SvtAv2TileCoeffBlock* b=blocks+i;
         if (b->plane) continue;
-        uint8_t zero=1u;
-        const uint32_t cw=b->width<32u?b->width:32u,ch=b->height<32u?b->height:32u;
-        for (uint32_t j=0u;j<cw*ch;++j) if (b->qcoeff[j]) {zero=0u;break;}
-        for (uint32_t y=b->y/4u;y<(b->y+b->height)/4u && y<height/4u;++y)
-            for (uint32_t x=b->x/4u;x<(b->x+b->width)/4u && x<cols;++x)
-                skip[(size_t)y*cols+x]=zero;
+        const uint32_t part = b->tx_partition;
+        const uint32_t tw = b->width >> (part && part != SVT_AV2_TX_PART_HORZ);
+        const uint32_t th = b->height >> (part && part != SVT_AV2_TX_PART_VERT);
+        const uint32_t size = SVT_AV2_MIN(tw, 32u) * SVT_AV2_MIN(th, 32u);
+        const int32_t* qcoeff = b->qcoeff;
+        for (uint32_t row=0u; row<b->height; row+=th) for (uint32_t col=0u; col<b->width; col+=tw) {
+            uint8_t zero=1u;
+            for (uint32_t j=0u;j<size;++j) if (qcoeff[j]) {zero=0u;break;}
+            const uint32_t top=(b->y+row)/4u, left=(b->x+col)/4u;
+            for (uint32_t y=top;y<top+th/4u && y<height/4u;++y)
+                for (uint32_t x=left;x<left+tw/4u && x<cols;++x)
+                    skip[(size_t)y*cols+x]=zero;
+            if (part) qcoeff += size;
+        }
     }
+}
+
+static SvtAv2Error video_pc_wiener_select(SvtAv2EncoderContext* c, const uint16_t* src, uint16_t* output,
+        uint32_t width, uint32_t height, uint32_t step) {
+    SvtAv2VideoCdfState* cdf = c->video_cdf;
+    SvtAv2FrameHeaderConfig* h = &cdf->frame_header;
+    const uint32_t ru = h->pc_wiener_unit ? h->pc_wiener_unit : 256u;
+    const uint32_t cols = SVT_AV2_MAX((width + ru / 2u) / ru, 1u);
+    const uint32_t rows = SVT_AV2_MAX((height + ru / 2u) / ru, 1u);
+    uint16_t model[6];
+    memcpy(model, h->primary_models->cdf[SVT_AV2_MODEL_PC_WIENER], sizeof(model));
+    uint32_t active = 0u;
+    for (uint32_t row = 0u; row < rows; ++row) {
+        const uint32_t top = row ? row * ru - 8u : 0u;
+        const uint32_t bottom = row + 1u == rows ? height : (row + 1u) * ru - 8u;
+        for (uint32_t col = 0u; col < cols; ++col) {
+            const uint32_t left = col * ru, right = col + 1u == cols ? width : left + ru;
+            uint64_t sse[2] = {0u}, cost[2];
+            for (uint32_t y = top; y < bottom; ++y) {
+                const uint8_t* target = c->frame_source.planes[0] + (size_t)y * c->frame_source.strides[0];
+                for (uint32_t x = left; x < right; ++x) {
+                    const int sample = svt_av2_sample_load(target + x * step, h->bit_depth);
+                    const int off = sample - src[(size_t)y * width + x];
+                    const int on = sample - output[(size_t)y * width + x];
+                    sse[0] += (uint64_t)(off * off);
+                    sse[1] += (uint64_t)(on * on);
+                }
+            }
+            uint16_t state[2][6];
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                SvtAv2EntropyEncoder rate;
+                svt_av2_entropy_rate_init(&rate);
+                memcpy(state[i], model, sizeof(model));
+                const uint64_t distortion[3] = {sse[i], 0u, 0u};
+                if (svt_av2_ccso64_symbol(&rate, state[i], i, 1u) ||
+                    ccso_auto_cost(c, distortion, rate.rate_q12, &cost[i]))
+                    return SVT_AV2_ERROR_INVALID_STATE;
+            }
+            const uint32_t use = cost[1] < cost[0];
+            memcpy(model, state[use], sizeof(model));
+            active += use;
+            if (!use) {
+                const uint32_t unit = row * cols + col;
+                h->pc_wiener_none_mask[unit / 64u] |= UINT64_C(1) << (unit & 63u);
+                for (uint32_t y = top; y < bottom; ++y)
+                    memcpy(output + (size_t)y * width + left, src + (size_t)y * width + left,
+                        (right - left) * sizeof(*output));
+            }
+        }
+    }
+    h->enable_pc_wiener = active != 0u;
+    if (active != cols * rows) {
+        SvtAv2EntropyModels replay;
+        uint64_t rate;
+        if (svt_av2_tile_rate_frame_models(h, c->coded_blocks, c->coded_block_count,
+                c->coded_modes, c->coded_block_count / 3u, &rate, &replay))
+            return SVT_AV2_ERROR_INVALID_STATE;
+        memcpy(cdf->rd_end.cdf[SVT_AV2_MODEL_PC_WIENER], replay.cdf[SVT_AV2_MODEL_PC_WIENER],
+            sizeof(replay.cdf[0]));
+        if (memcmp(&cdf->rd_end, &replay, sizeof(replay))) return SVT_AV2_ERROR_INVALID_STATE;
+    }
+    fprintf(stderr, "P_RESTORATION_RD hint=%u active=%u units=%u\n", h->order_hint, active, cols * rows);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error video_pc_wiener(SvtAv2EncoderContext* c, const uint16_t* src, const uint16_t* deblocked,
+    uint32_t qindex, int automatic) {
+    const uint32_t width = c->frame_width, height = c->frame_height, depth = c->config.bit_depth;
+    const uint32_t stride = width / 4u, step = depth > 8u ? 2u : 1u;
+    const size_t samples = (size_t)width * height;
+    uint16_t* output = (uint16_t*)malloc(samples * sizeof(*output));
+    uint8_t* skip = (uint8_t*)calloc(samples / 16u, 1u);
+    SvtAv2Error err = SVT_AV2_ERROR_OUT_OF_MEMORY;
+    if (output && skip) {
+        pc_wiener_skip_map(skip, c->coded_blocks, c->coded_block_count, stride, height);
+        err = svt_av2_pcwiener_filter_y_parallel(src, width, output, width, width, height,
+            depth, qindex, skip, stride, deblocked, c->config.threads) ?
+            SVT_AV2_ERROR_INVALID_STATE : SVT_AV2_ERROR_NONE;
+        if (!err && automatic) err = video_pc_wiener_select(c, src, output, width, height, step);
+        if (!err)
+            for (uint32_t y = 0u; y < height; ++y)
+                for (uint32_t x = 0u; x < width; ++x)
+                    svt_av2_sample_store(c->recon.planes[0] + (size_t)y * c->recon.strides[0] + x * step,
+                        depth, output[(size_t)y * width + x]);
+    }
+    free(output);
+    free(skip);
+    return err;
 }
 static SvtAv2Error pc_wiener_try(SvtAv2EncoderContext* c,CcsoAuto* w,int ccso_on,size_t* bytes,const uint16_t* deblocked) {
     const uint32_t width=c->frame_width,height=c->frame_height,cols=width/4u;
@@ -1891,6 +2089,255 @@ static SvtAv2ReferenceFrame* pyramid_slot(SvtAv2EncoderContext* c, unsigned slot
     return &c->video_cdf->extra_ref[slot-2u];
 }
 
+static uint32_t global_patch_sad(const SvtAv2FrameBuffer* source, const SvtAv2FrameBuffer* reference,
+    int cx, int cy, int dx, int dy) {
+    const uint32_t depth = source->bit_depth, step = depth > 8u ? 2u : 1u;
+    const uint32_t clip = 32u << (depth - 8u);
+    uint32_t sad = 0;
+    for (int y = cy - 24; y < cy + 24; y += 6) {
+        const uint8_t* src = source->planes[0] + (size_t)y * source->strides[0];
+        const uint8_t* ref = reference->planes[0] + (size_t)(y + dy) * reference->strides[0];
+        for (int x = cx - 24; x < cx + 24; x += 6) {
+            const uint32_t d = (uint32_t)abs((int)svt_av2_sample_load(src + (size_t)x * step, depth) -
+                (int)svt_av2_sample_load(ref + (size_t)(x + dx) * step, depth));
+            sad += SVT_AV2_MIN(d, clip);
+        }
+    }
+    return sad;
+}
+
+static uint64_t global_zoom_sad(const SvtAv2FrameBuffer* src, const SvtAv2FrameBuffer* ref,
+    SvtAv2GlobalMotion trial) {
+    const int w = (int)src->visible_width, h = (int)src->visible_height;
+    const uint32_t depth = src->bit_depth, bytes = depth > 8u ? 2u : 1u;
+    const uint32_t clip = 32u << (depth - 8u);
+    uint64_t sad = 0;
+    for (int gy = 0; gy < 36; ++gy) {
+        const int y = (2 * gy + 1) * h / 72;
+        const int qy = SVT_AV2_MIN((h - 1) * 1024, SVT_AV2_MAX(0,
+            y * 1024 + (y - h / 2) * trial.zoom + trial.ty * 128));
+        const int y0 = qy >> 10, fy = qy & 1023;
+        const uint8_t* top = ref->planes[0] + (size_t)y0 * ref->strides[0];
+        const uint8_t* bottom = ref->planes[0] + (size_t)SVT_AV2_MIN(y0 + 1, h - 1) * ref->strides[0];
+        const uint8_t* in = src->planes[0] + (size_t)y * src->strides[0];
+        for (int gx = 0; gx < 64; ++gx) {
+            const int x = (2 * gx + 1) * w / 128;
+            const int qx = SVT_AV2_MIN((w - 1) * 1024, SVT_AV2_MAX(0,
+                x * 1024 + (x - w / 2) * trial.zoom + trial.tx * 128));
+            const int x0 = qx >> 10, fx = qx & 1023;
+            const size_t left = (size_t)x0 * bytes, right = (size_t)SVT_AV2_MIN(x0 + 1, w - 1) * bytes;
+            const uint32_t a = (1024 - fx) * svt_av2_sample_load(top + left, depth) +
+                fx * svt_av2_sample_load(top + right, depth);
+            const uint32_t b = (1024 - fx) * svt_av2_sample_load(bottom + left, depth) +
+                fx * svt_av2_sample_load(bottom + right, depth);
+            const int sample = (int)((a * (1024 - fy) + b * fy + (1u << 19u)) >> 20u);
+            const uint32_t delta = (uint32_t)abs(sample - svt_av2_sample_load(in + (size_t)x * bytes, depth));
+            sad += SVT_AV2_MIN(delta, clip);
+        }
+    }
+    return sad;
+}
+
+static SvtAv2GlobalMotion estimate_global_zoom(const SvtAv2FrameBuffer* source,
+    const SvtAv2FrameBuffer* reference) {
+    const int rx = (int)source->visible_width / 4, ry = (int)source->visible_height / 4;
+    const SvtAv2GlobalMotion identity = {0};
+    if (!reference || rx < 48 || ry < 48) return identity;
+    int sum_dx = 0, sum_dy = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const int x = i & 1u ? rx : -rx, y = i & 2u ? ry : -ry;
+        const int cx = 2 * rx + x, cy = 2 * ry + y;
+        uint32_t best = global_patch_sad(source, reference, cx, cy, 0, 0);
+        int bx = 0, by = 0;
+        for (int dy = -16; dy <= 16; dy += 2) for (int dx = -16; dx <= 16; dx += 2) {
+            const uint32_t sad = global_patch_sad(source, reference, cx, cy, dx, dy);
+            if (sad < best) { best = sad; bx = dx; by = dy; }
+        }
+        const int x0 = bx, y0 = by;
+        for (int dy = y0 - 1; dy <= y0 + 1; ++dy) for (int dx = x0 - 1; dx <= x0 + 1; ++dx) {
+            const uint32_t sad = global_patch_sad(source, reference, cx, cy, dx, dy);
+            if (sad < best) { best = sad; bx = dx; by = dy; }
+        }
+        sum_dx += bx;
+        sum_dy += by;
+    }
+    const uint64_t zero = global_zoom_sad(source, reference, identity);
+    uint64_t cost = zero;
+    SvtAv2GlobalMotion best = identity;
+    /* A zoom shifts the individual patches even when the image centre
+     * stays fixed. Screen the stationary centre alongside their mean pan. */
+    for (int zoom = -32; zoom <= 32; zoom += 2) {
+        const SvtAv2GlobalMotion trials[] = {{zoom, 0, 0}, {zoom, 2 * sum_dx, 2 * sum_dy}};
+        for (unsigned i = 0; i < sizeof(trials) / sizeof(trials[0]); ++i) {
+            const uint64_t sad = global_zoom_sad(source, reference, trials[i]);
+            if (sad < cost) { best = trials[i]; cost = sad; }
+        }
+    }
+    for (int step = 16; step > 0; step /= 2) {
+        const int qstep = SVT_AV2_MAX(1, step / 2);
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            const SvtAv2GlobalMotion center = best;
+            const uint64_t start = cost;
+            const SvtAv2GlobalMotion trials[] = {
+                {center.zoom - qstep, center.tx, center.ty}, {center.zoom + qstep, center.tx, center.ty},
+                {center.zoom, center.tx - step, center.ty}, {center.zoom, center.tx + step, center.ty},
+                {center.zoom, center.tx, center.ty - step}, {center.zoom, center.tx, center.ty + step}
+            };
+            for (unsigned i = 0; i < sizeof(trials) / sizeof(trials[0]); ++i) {
+                const SvtAv2GlobalMotion t = trials[i];
+                if (abs(t.zoom) > 32 || abs(t.tx) > 128 || abs(t.ty) > 128) continue;
+                const uint64_t sad = global_zoom_sad(source, reference, t);
+                if (sad < cost) { best = t; cost = sad; }
+            }
+            if (cost == start) break;
+        }
+    }
+    if (20u * cost >= 19u * zero) return identity;
+    best.tx -= (int32_t)lround((source->visible_width / 2u) * (best.zoom / 128.0));
+    best.ty -= (int32_t)lround((source->visible_height / 2u) * (best.zoom / 128.0));
+    return best;
+}
+
+/* Refine only confirmed zooms in the units of the coded AV2 model.
+ * Score sparse, tile-aligned luma samples through the decoder's warp filter. */
+static uint64_t global_warp_error(const SvtAv2FrameBuffer* src,
+    const SvtAv2FrameBuffer* const refs[2], const SvtAv2GlobalMotion trial[2], uint64_t limit) {
+    SvtAv2WarpModel warp[2];
+    const unsigned count = refs[1] ? 2u : 1u;
+    for (unsigned rank = 0; rank < count; ++rank) {
+        const SvtAv2GlobalMotion model = trial[rank];
+        const int32_t scale = 65536 + 64 * model.zoom;
+        warp[rank] = (SvtAv2WarpModel){{8192 * model.tx, 8192 * model.ty, scale, 0, 0, scale}};
+    }
+    const uint32_t depth = src->bit_depth, step = depth > 8u ? 2u : 1u;
+    const uint32_t clip = 32u << (depth - 8u);
+    uint64_t error = 0;
+    for (uint32_t y = 24u; y + 8u <= src->visible_height; y += 64u) {
+        for (uint32_t x = 24u; x + 8u <= src->visible_width; x += 64u) {
+            const SvtAv2BlockView block = {.x = x, .y = y, .w = 8u, .h = 8u};
+            uint16_t samples[64];
+            const int valid = refs[1] ?
+                svt_av2_warp_predict_compound(warp, refs[0], refs[1], 0u, &block, samples) :
+                svt_av2_warp_predict_plane(&warp[0], refs[0], 0u, &block, samples);
+            if (!valid) return UINT64_MAX;
+            for (uint32_t row = 0; row < 8u; ++row) {
+                const uint8_t* in = src->planes[0] + (size_t)(y + row) * src->strides[0] + (size_t)x * step;
+                for (uint32_t col = 0; col < 8u; ++col) {
+                    const uint32_t diff = (uint32_t)abs((int)samples[8u * row + col] -
+                        (int)svt_av2_sample_load(in + (size_t)col * step, depth));
+                    error += SVT_AV2_MIN(diff, clip);
+                }
+            }
+            if (error >= limit) return error;
+        }
+    }
+    return error;
+}
+
+static SvtAv2GlobalMotion refine_global_zoom(const SvtAv2FrameBuffer* src,
+    const SvtAv2FrameBuffer* ref, SvtAv2GlobalMotion best) {
+    const SvtAv2FrameBuffer* refs[2] = {ref, NULL};
+    SvtAv2GlobalMotion motion[2] = {best, {0}};
+    uint64_t cost = global_warp_error(src, refs, motion, UINT64_MAX);
+    if (cost == UINT64_MAX) return best;
+    const int32_t center_x = (int32_t)lround((src->visible_width / 2u) / 128.0);
+    const int32_t center_y = (int32_t)lround((src->visible_height / 2u) / 128.0);
+    for (int step = 2; step; --step) {
+        const SvtAv2GlobalMotion anchor = best;
+        const SvtAv2GlobalMotion trials[] = {
+            {anchor.zoom - 1, anchor.tx + center_x, anchor.ty + center_y},
+            {anchor.zoom + 1, anchor.tx - center_x, anchor.ty - center_y},
+            {anchor.zoom, anchor.tx - step, anchor.ty},
+            {anchor.zoom, anchor.tx + step, anchor.ty},
+            {anchor.zoom, anchor.tx, anchor.ty - step},
+            {anchor.zoom, anchor.tx, anchor.ty + step},
+        };
+        for (unsigned i = 0; i < sizeof(trials) / sizeof(trials[0]); ++i) {
+            const SvtAv2GlobalMotion trial = trials[i];
+            if (trial.zoom * anchor.zoom <= 0 || abs(trial.zoom) > 32) continue;
+            motion[0] = trial;
+            const uint64_t error = global_warp_error(src, refs, motion, cost);
+            if (error < cost) { best = trial; cost = error; }
+        }
+    }
+    return best;
+}
+
+/* Refine the pair against the normalized compound warp, following
+ * the integerized model search used by SVT-AV1 for each reference. */
+static int refine_camera_pair(const SvtAv2FrameBuffer* source, const SvtAv2FrameBuffer* const refs[2],
+    SvtAv2GlobalMotion motion[2]) {
+    const uint64_t original = global_warp_error(source, refs, motion, UINT64_MAX);
+    if (!original || original == UINT64_MAX) return 0;
+    uint64_t best = original;
+    SvtAv2GlobalMotion selected[2] = {motion[0], motion[1]};
+    const int32_t center_x = (int32_t)lround((source->visible_width / 2u) / 128.0);
+    const int32_t center_y = (int32_t)lround((source->visible_height / 2u) / 128.0);
+    for (int step = 2; step; --step) {
+        for (unsigned rank = 0; rank < 2u; ++rank) {
+            const SvtAv2GlobalMotion seed = selected[rank];
+            const SvtAv2GlobalMotion proposals[] = {
+                {seed.zoom - 1, seed.tx + center_x, seed.ty + center_y},
+                {seed.zoom + 1, seed.tx - center_x, seed.ty - center_y},
+                {seed.zoom, seed.tx - step, seed.ty}, {seed.zoom, seed.tx + step, seed.ty},
+                {seed.zoom, seed.tx, seed.ty - step}, {seed.zoom, seed.tx, seed.ty + step},
+            };
+            for (unsigned i = 0; i < sizeof(proposals) / sizeof(proposals[0]); ++i) {
+                const SvtAv2GlobalMotion candidate = proposals[i];
+                if (candidate.zoom * seed.zoom <= 0 || abs(candidate.zoom) > 32) continue;
+                SvtAv2GlobalMotion pair[2] = {selected[0], selected[1]};
+                pair[rank] = candidate;
+                const uint64_t error = global_warp_error(source, refs, pair, best);
+                if (error < best) {
+                    best = error;
+                    selected[rank] = candidate;
+                }
+            }
+        }
+    }
+    /* Ignore improvements below the precision of the sparse comparison. */
+    if (original - best <= original / 256u) return 0;
+    memcpy(motion, selected, sizeof(selected));
+    return 1;
+}
+
+static unsigned anchor_region_sad(const SvtAv2FrameBuffer* source, const SvtAv2FrameBuffer* ref,
+    unsigned bx, unsigned by) {
+    const int width = (int)source->visible_width, height = (int)source->visible_height;
+    const int step = source->bit_depth > 8u ? 2 : 1;
+    unsigned best = UINT32_MAX;
+    for (int dy = -8; dy <= 8; dy += 8) for (int dx = -8; dx <= 8; dx += 8) {
+        unsigned error = 0;
+        for (int y = (int)by + 4; y < height && y < (int)by + 32; y += 8) {
+            const int ry = SVT_AV2_MAX(0, SVT_AV2_MIN(height - 1, y + dy));
+            const uint8_t* a = source->planes[0] + (size_t)y * source->strides[0];
+            const uint8_t* b = ref->planes[0] + (size_t)ry * ref->strides[0];
+            for (int x = (int)bx + 4; x < width && x < (int)bx + 32; x += 8) {
+                const int rx = SVT_AV2_MAX(0, SVT_AV2_MIN(width - 1, x + dx));
+                error += (unsigned)abs((int)svt_av2_sample_load(a + x * step, source->bit_depth) -
+                    (int)svt_av2_sample_load(b + rx * step, source->bit_depth));
+            }
+        }
+        best = SVT_AV2_MIN(best, error);
+    }
+    return best;
+}
+
+static uint64_t anchor_luma_sse(const SvtAv2FrameBuffer* source, const SvtAv2FrameBuffer* ref) {
+    const unsigned depth = source->bit_depth, step = depth > 8u ? 2u : 1u;
+    uint64_t sse = 0;
+    for (unsigned y = 2u; y < source->visible_height; y += 4u) {
+        const uint8_t* src = source->planes[0] + (size_t)y * source->strides[0];
+        const uint8_t* pred = ref->planes[0] + (size_t)y * ref->strides[0];
+        for (unsigned x = 2u; x < source->visible_width; x += 4u) {
+            const int d = (int)svt_av2_sample_load(src + x * step, depth) -
+                (int)svt_av2_sample_load(pred + x * step, depth);
+            sse += (uint64_t)(d * d);
+        }
+    }
+    return sse;
+}
+
 static SvtAv2PictureReference picture_reference(SvtAv2EncoderContext* context, SvtAv2AnchorProbe* probe) {
     SvtAv2PictureReference refs = {0};
     if (context->config.prediction_structure != SVT_AV2_PRED_LOW_DELAY_P) return refs;
@@ -1938,6 +2385,118 @@ static SvtAv2PictureReference picture_reference(SvtAv2EncoderContext* context, S
         }
         refs.predictor = pyramid_slot(context, refs.reference_slot);
         const char* bank = getenv("SVT_AV2_REF_SEARCH");
+        const int quiet_bank = bank && !strcmp(bank, "anchor-quiet-past");
+        const int short_pyramid = context->adaptive_pyramid == 3u || context->smooth_pyramid;
+        if (quiet_bank && !nested && !outer && refs.dual_ref && !refs.secondary_reference &&
+            short_pyramid && context->dual_ref_cadence &&
+            context->anchor_source_valid && probe->source_q8 < 192u) {
+            /* Repeated drawings may alternate. Retain the coding order and
+             * refresh slot while selecting a single recent predictor. */
+            const SvtAv2FrameBuffer* source = &context->frame_source;
+            const SvtAv2FrameBuffer* primary = svt_av2_reference_view(refs.predictor);
+            uint64_t best = anchor_luma_sse(source, primary) * 15u / 16u;
+            for (unsigned slot = 0u; slot < 5u; ++slot) {
+                const unsigned display = context->slot_display[slot];
+                if (display >= pts || pts - display > 16u || slot == context->latest_slot) continue;
+                SvtAv2ReferenceFrame* candidate = pyramid_slot(context, slot);
+                const SvtAv2FrameBuffer* ref = svt_av2_reference_view(candidate);
+                if (!ref) continue;
+                const uint64_t cost = anchor_luma_sse(source, ref);
+                if (cost >= best) continue;
+                best = cost;
+                refs.reference_slot = slot;
+                refs.predictor = candidate;
+                refs.ref_distance[0] = pts - display;
+            }
+        }
+        const char* global = getenv("SVT_AV2_VIDEO_GLOBAL_ZOOM");
+        if (global && !strcmp(global, "1") && context->config.motion_optimization == 5u &&
+            context->frame_source.chroma_format == SVT_AV2_CHROMA_420) {
+            const char* trace = getenv("SVT_AV2_ANCHOR_TRACE");
+            const char* tail_warp = getenv("SVT_AV2_INTER_CAMERA_TAIL_WARP");
+            const int camera_tail = !nested && !outer && !refs.secondary_reference &&
+                context->smooth_pyramid && context->camera_pyramid && tail_warp && !strcmp(tail_warp, "1");
+            if (outer || camera_tail) {
+                const SvtAv2FrameBuffer* ref = svt_av2_reference_view(refs.predictor);
+                refs.global_motion = estimate_global_zoom(&context->frame_source, ref);
+                const char* refine = getenv("SVT_AV2_GLOBAL_ZOOM_REFINE");
+                const int use_refine = refine && (!strcmp(refine, "warp") ||
+                    (camera_tail && !strcmp(refine, "tail")));
+                if (refs.global_motion.zoom && refs.ref_distance[0] && refs.ref_distance[0] <= 8u && use_refine) {
+                    const SvtAv2GlobalMotion original = refs.global_motion;
+                    refs.global_motion = refine_global_zoom(&context->frame_source, ref, original);
+                    if (trace && !strcmp(trace, "1"))
+                        fprintf(stderr, "global_zoom_refine hint=%u before=%d,%d,%d after=%d,%d,%d\n",
+                            pts, original.zoom, original.tx, original.ty, refs.global_motion.zoom,
+                            refs.global_motion.tx, refs.global_motion.ty);
+                }
+                if (trace && !strcmp(trace, "1"))
+                    fprintf(stderr, "global_zoom hint=%u zoom=%d tx=%d ty=%d\n",
+                        pts, refs.global_motion.zoom, refs.global_motion.tx, refs.global_motion.ty);
+            } else if (nested && refs.secondary_reference && refs.ref_distance[0] == refs.ref_distance[1]) {
+                const SvtAv2FrameBuffer* pair[2] = {
+                    svt_av2_reference_view(refs.predictor), svt_av2_reference_view(refs.secondary_reference)
+                };
+                refs.projected_motion[0] = estimate_global_zoom(&context->frame_source, pair[0]);
+                refs.projected_motion[1] = estimate_global_zoom(&context->frame_source, pair[1]);
+                const char* joint = getenv("SVT_AV2_INTER_CAMERA_JOINT_WARP");
+                const int wide_joint = joint && !strcmp(joint, "wide");
+                const unsigned joint_distance = wide_joint ? 16u : 4u;
+                const int refined = joint && (wide_joint || !strcmp(joint, "1")) &&
+                    refs.refresh_mask && refs.ref_distance[0] && refs.ref_distance[0] <= joint_distance &&
+                    refs.projected_motion[0].zoom * refs.projected_motion[1].zoom < 0 &&
+                    refine_camera_pair(&context->frame_source, pair, refs.projected_motion);
+                if (refined && trace && !strcmp(trace, "1")) {
+                    fprintf(stderr, "camera_joint_warp hint=%u future=%d,%d,%d past=%d,%d,%d\n", pts,
+                        refs.projected_motion[0].zoom, refs.projected_motion[0].tx, refs.projected_motion[0].ty,
+                        refs.projected_motion[1].zoom, refs.projected_motion[1].tx, refs.projected_motion[1].ty);
+                }
+                if (trace && !strcmp(trace, "1") &&
+                    (refs.projected_motion[0].zoom || refs.projected_motion[1].zoom))
+                    fprintf(stderr, "global_zoom_pair hint=%u future=%d past=%d\n",
+                        pts, refs.projected_motion[0].zoom, refs.projected_motion[1].zoom);
+            }
+        }
+        if (outer && short_pyramid && context->config.motion_optimization == 5u &&
+            !refs.global_motion.zoom && (quiet_bank || (bank && !strcmp(bank, "anchor-two-past")))) {
+            const SvtAv2FrameBuffer* alternatives[5] = {0};
+            unsigned mask = 0u;
+            for (unsigned slot = 0u; slot < 5u; ++slot) {
+                const unsigned display = context->slot_display[slot];
+                const unsigned distance = pts - display;
+                if (display >= context->anchor_display || distance > 31u ||
+                    distance > 8u * refs.ref_distance[0])
+                    continue;
+                alternatives[slot] = svt_av2_reference_view(pyramid_slot(context, slot));
+                if (alternatives[slot]) mask |= 1u << slot;
+            }
+            if (mask) {
+                const SvtAv2FrameBuffer* src = &context->frame_source;
+                const SvtAv2FrameBuffer* primary = svt_av2_reference_view(refs.predictor);
+                uint64_t single = 0u, selected[5] = {0};
+                for (unsigned y = 0; y < src->visible_height; y += 32u) {
+                    for (unsigned x = 0; x < src->visible_width; x += 32u) {
+                        const unsigned a = anchor_region_sad(src, primary, x, y);
+                        single += a;
+                        for (unsigned slot = 0u; slot < 5u; ++slot) {
+                            if (!alternatives[slot]) continue;
+                            const unsigned b = anchor_region_sad(src, alternatives[slot], x, y);
+                            selected[slot] += SVT_AV2_MIN(a, b);
+                        }
+                    }
+                }
+                /* Pay for the second logical reference only with a clear
+                 * regional gain. Keep the latest anchor as rank zero. */
+                uint64_t best = single * 7u;
+                for (unsigned slot = 0u; slot < 5u; ++slot) {
+                    if (!alternatives[slot] || selected[slot] * 8u >= best) continue;
+                    best = selected[slot] * 8u;
+                    refs.secondary_slot = slot;
+                    refs.secondary_reference = pyramid_slot(context, slot);
+                    refs.ref_distance[1] = pts - context->slot_display[slot];
+                }
+            }
+        }
         if (nested && bank && !strcmp(bank,"past-bank")) {
             uint64_t best;
             compare_reference_pair(&context->frame_source,&refs,&best);
@@ -2133,7 +2692,7 @@ static SvtAv2Error show_reference(SvtAv2EncoderContext* c, uint32_t slot, uint32
 /* Compare the actual coded P packet against a 6-byte show-existing packet
  * before publishing its pixels, reference slots or inherited entropy bank. */
 static SvtAv2Error display_cost(const SvtAv2EncoderContext* c, const SvtAv2FrameBuffer* pixels,
-        size_t bytes, uint64_t* cost) {
+        uint64_t rate_q12, uint64_t* cost) {
     const uint32_t depth = c->frame_source.bit_depth, step = depth > 8u ? 2u : 1u;
     uint64_t sse[3] = {0};
     const char* detail=getenv("SVT_AV2_DETAIL_RD");
@@ -2155,20 +2714,60 @@ static SvtAv2Error display_cost(const SvtAv2EncoderContext* c, const SvtAv2Frame
             }
         }
     }
-    return ccso_auto_cost(c, sse, (uint64_t)bytes * 32768u, cost);
+    return ccso_auto_cost(c, sse, rate_q12, cost);
+}
+
+static int display_preserves_detail(const SvtAv2EncoderContext* c, const SvtAv2FrameBuffer* ref) {
+    const SvtAv2FrameBuffer* src = &c->frame_source;
+    const unsigned depth = src->bit_depth, step = depth > 8u ? 2u : 1u;
+    const int margin = 4 << (depth - 8u);
+    unsigned changed_cells = 0;
+    for (unsigned p = 0; p < 3u; ++p) {
+        const unsigned w = svt_av2_picture_plane_width(src, p);
+        const unsigned h = svt_av2_picture_plane_height(src, p);
+        for (unsigned top = 0; top < h; top += 8u) {
+            for (unsigned left = 0; left < w; left += 8u) {
+                int excess = 0, samples = 0;
+                for (unsigned y = top; y < SVT_AV2_MIN(top + 8u, h); y += 2u) {
+                    const uint8_t* in = src->planes[p] + (size_t)y * src->strides[p];
+                    const uint8_t* old = ref->planes[p] + (size_t)y * ref->strides[p];
+                    const uint8_t* coded = c->recon.planes[p] + (size_t)y * c->recon.strides[p];
+                    for (unsigned x = left; x < SVT_AV2_MIN(left + 8u, w); x += 2u) {
+                        const int sample = svt_av2_sample_load(in + x * step, depth);
+                        excess += abs(sample - svt_av2_sample_load(old + x * step, depth)) -
+                            abs(sample - svt_av2_sample_load(coded + x * step, depth));
+                        ++samples;
+                    }
+                }
+                /* Keep a strong local change or a change extending over
+                 * several cells. Isolated small errors can reuse the reference. */
+                if (excess > 2 * margin * samples ||
+                    (excess > margin * samples && ++changed_cells >= 4u))
+                    return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /* A hidden anchor and its first midpoint share one temporal unit. Only the
  * last midpoint appends a second unit to display the anchor at its own PTS. */
-static SvtAv2Error select_reference_display(SvtAv2EncoderContext* c, size_t bytes, int midpoint, const SvtAv2PictureReference* refs, int* used) {
+static SvtAv2Error select_reference_display(SvtAv2EncoderContext* c, size_t bytes, int midpoint,
+    const SvtAv2PictureReference* refs, int quiet, int* used) {
     const unsigned role = midpoint ? c->video_cdf->frame_header.paired_role : 0u;
     const int first = role == SVT_AV2_FIRST_MIDPOINT || role == SVT_AV2_ONLY_MIDPOINT;
     const uint32_t pts = c->motion_q >= 13u ? lookahead_display(c) : c->pictures_encoded;
     const int last = role == SVT_AV2_LAST_MIDPOINT || role == SVT_AV2_ONLY_MIDPOINT;
     const unsigned bits_for_hint = (c->adaptive_pyramid >= 3u ? 3u : c->motion_q == 20u ? 2u : 1u) + 4u + c->order_hint_bits;
     const size_t overlay_bytes = 4u + (bits_for_hint + 7u)/8u - 2u * first + 5u * last;
+    const char* scale = getenv("SVT_AV2_SHOW_REF_LAMBDA_SCALE");
+    const long percent = scale ? strtol(scale, NULL, 10) : 0;
+    const char* scope = getenv("SVT_AV2_SHOW_REF_LAMBDA_SCOPE");
+    const int guard_detail = scope && !strcmp(scope, "quiet-local");
+    const int in_scope = !scope || (strcmp(scope, "quiet") && !guard_detail) || quiet;
+    const uint32_t rate_scale = in_scope && percent >= 50 && percent <= 400 ? (uint32_t)percent : 100u;
     uint64_t best;
-    SvtAv2Error err = display_cost(c, &c->recon, bytes, &best);
+    SvtAv2Error err = display_cost(c, &c->recon, (uint64_t)bytes * 32768u * rate_scale / 100u, &best);
     if (err) return err;
     const SvtAv2FrameBuffer* selected = NULL;
     uint32_t slot = c->latest_slot;
@@ -2179,9 +2778,9 @@ static SvtAv2Error select_reference_display(SvtAv2EncoderContext* c, size_t byte
         const SvtAv2FrameBuffer* ref = stored ? svt_av2_reference_view(stored) : NULL;
         if (!ref) continue;
         uint64_t cost;
-        err = display_cost(c, ref, overlay_bytes, &cost);
+        err = display_cost(c, ref, (uint64_t)overlay_bytes * 32768u * rate_scale / 100u, &cost);
         if (err) return err;
-        if (cost <= best) {
+        if (cost <= best && (!guard_detail || !quiet || display_preserves_detail(c, ref))) {
             best = cost;
             selected = ref;
             slot = c->display_all_slots ? rank : c->motion_q == 20u ? (rank ? refs->secondary_slot : refs->reference_slot) : c->latest_slot ^ rank;
@@ -2191,6 +2790,98 @@ static SvtAv2Error select_reference_display(SvtAv2EncoderContext* c, size_t byte
     if (!selected) return SVT_AV2_ERROR_NONE;
     err = svt_av2_picture_copy_in(&c->recon, selected);
     return err ? err : show_reference(c, slot, pts, first, last ? (int)c->video_cdf->frame_header.reference_slot : -1);
+}
+
+static SvtAv2Error prepare_video_tmvp(SvtAv2VideoTmvp* tmvp, SvtAv2FrameHeaderConfig* h,
+    const SvtAv2PictureReference* refs, uint32_t display) {
+    if (!tmvp) return SVT_AV2_ERROR_NONE;
+    h->enable_ref_frame_mvs = 1u;
+    h->reduced_ref_frame_mvs_mode = tmvp->mode == VIDEO_TMVP_REDUCED;
+    if (tmvp->mode == VIDEO_TMVP_SIGNAL || !refs->secondary_reference ||
+        h->compound_average == 1u || h->skip_mode || h->drl_reorder || h->enable_refmvbank ||
+        h->num_same_ref_compound || h->flex_mv_precision || h->video_amvd ||
+        getenv("SVT_AV2_INTER_DRL") || h->mv_half != 2u ||
+        ((h->frame_width | h->frame_height) & 7u)) return SVT_AV2_ERROR_NONE;
+    const unsigned first = refs->reference_slot, second = refs->secondary_slot;
+    if (first >= 6u || second >= 6u || first == second) return SVT_AV2_ERROR_INVALID_STATE;
+    const unsigned mask = (1u << first) | (1u << second);
+    if ((tmvp->valid_slots & mask) != mask) return SVT_AV2_ERROR_NONE;
+    TemporalMvpField* field = &tmvp->field;
+    if (field->width != (int)h->frame_width || field->height != (int)h->frame_height) {
+        temporal_mvp_field_destroy(field);
+        if (!temporal_mvp_field_init(field, (int)h->frame_width, (int)h->frame_height))
+            return SVT_AV2_ERROR_OUT_OF_MEMORY;
+    }
+    const TemporalMvpFrame* history[2] = {&tmvp->slots[first], &tmvp->slots[second]};
+    if (!temporal_mvp_project(field, (int32_t)display, history, 2, (int)h->reduced_ref_frame_mvs_mode))
+        return SVT_AV2_ERROR_NONE;
+    if (field->ref_distance[0] != (h->paired_role >= SVT_AV2_ONLY_MIDPOINT ? -1 : 1) * (int)h->ref_distance[0] ||
+        field->ref_distance[1] != (int)h->ref_distance[1]) return SVT_AV2_ERROR_NONE;
+    /* The encoder restricts absolute MVs and quarter MVDs below the AV2
+     * syntax limits. Keep the whole frame off if a projection could leave
+     * an empty lattice; a decoder-side candidate cannot be dropped per leaf. */
+    const int32_t bound = svt_av2_motion_q3_limit(h->wide_motion) * 3 - 1;
+    for (int y = 0; y < field->rows; ++y) for (int x = 0; x < field->cols; ++x) {
+        TemporalMvpVector v;
+        for (int rank = 0; rank < 2; ++rank)
+            if (temporal_mvp_candidate(field, y, x, rank, &v) &&
+                (abs(v.row) > bound || abs(v.col) > bound)) return SVT_AV2_ERROR_NONE;
+    }
+    h->temporal_mvp = field;
+    h->allow_ref_frame_mvs = 1u;
+    return SVT_AV2_ERROR_NONE;
+}
+
+/* Match the committed pixel-slot transaction. Show-existing never creates a
+ * new snapshot. Resolve historical rank metadata before overwriting a slot. */
+static SvtAv2Error commit_video_tmvp(SvtAv2EncoderContext* c, const SvtAv2PictureReference* refs) {
+    SvtAv2VideoCdfState* cdf = c->video_cdf;
+    SvtAv2VideoTmvp* tmvp = cdf ? cdf->tmvp : NULL;
+    if (!tmvp) return SVT_AV2_ERROR_NONE;
+    const SvtAv2FrameHeaderConfig* h = &cdf->frame_header;
+    const uint32_t display = lookahead_display(c);
+    if (tmvp->trace)
+        fprintf(stderr, "tmvp frame=%u hint=%u allow=%u process=%d cells=%zu\n", c->pictures_encoded,
+            display, h->allow_ref_frame_mvs, h->allow_ref_frame_mvs ? tmvp->field.process_count : 0,
+            h->allow_ref_frame_mvs ? tmvp->field.valid_count : 0u);
+    if (tmvp->mode == VIDEO_TMVP_SIGNAL || (refs->predictor && !refs->refresh_mask)) return SVT_AV2_ERROR_NONE;
+    const int count = refs->secondary_reference ? 2 : refs->predictor ? 1 : 0;
+    const unsigned slot = count ? refs->refresh_slot : 0u;
+    const unsigned source[2] = {refs->reference_slot, refs->secondary_slot};
+    if (slot >= 6u) return SVT_AV2_ERROR_INVALID_STATE;
+    TemporalMvpReference history[2];
+    for (int i = 0; i < count; ++i) {
+        if (source[i] >= 6u || !tmvp->slots[source[i]].cells) return SVT_AV2_ERROR_INVALID_STATE;
+        history[i] = tmvp->slots[source[i]].picture;
+    }
+    TemporalMvpFrame next = {0};
+    const TemporalMvpReference picture = {(int32_t)h->order_hint, (int32_t)display, 0u};
+    if (!temporal_mvp_frame_init(&next, (int)c->frame_width, (int)c->frame_height, picture, count != 0,
+                                 history, count)) return SVT_AV2_ERROR_OUT_OF_MEMORY;
+    int compatible = 1;
+    if (count) for (size_t i = 0; i < c->coded_block_count / 3u; ++i) {
+        const SvtAv2TileCoeffBlock* b = &c->coded_blocks[i * 3u];
+        const SvtAv2TileBlockMode* mode = &c->coded_modes[i];
+        if (mode->blend_mask > 2u || (count == 1 && mode->reference_rank > 0u)) {
+            compatible = 0;
+            break;
+        }
+        const int pair = count == 2 && mode->reference_rank == 2u;
+        const int rank[2] = {count == 1 || pair ? 0 : (int)mode->reference_rank, 1};
+        const int scale = count == 2 ? 1 : 1 << (3u - h->mv_half);
+        const TemporalMvpVector mv[2] = {{mode->mv_y * scale, mode->mv_x * scale},
+                                        {mode->second_y * scale, mode->second_x * scale}};
+        if (!temporal_mvp_frame_save_block(&next, (int)(b->y / 4u), (int)(b->x / 4u),
+                (int)(b->width / 4u), (int)(b->height / 4u), rank, mv, mode->is_inter ? 1 + pair : 0)) {
+            temporal_mvp_frame_destroy(&next);
+            return SVT_AV2_ERROR_INVALID_STATE;
+        }
+    }
+    temporal_mvp_frame_destroy(&tmvp->slots[slot]);
+    tmvp->slots[slot] = next;
+    if (compatible) tmvp->valid_slots |= 1u << slot;
+    else tmvp->valid_slots &= ~(1u << slot);
+    return SVT_AV2_ERROR_NONE;
 }
 
 #include "still_columns.inc"
@@ -2209,7 +2900,7 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
     const uint32_t retain_reference = refs.retain_reference || disposable;
     context->previous_anchor_input = 0;
     if (context->repeat_anchor_input && refs.predictor && !refs.paired_role &&
-        (lookahead_display(context) & 15u) && context->adaptive_pyramid == 3u) {
+        (lookahead_display(context) & 15u) && (context->adaptive_pyramid == 3u || context->smooth_pyramid)) {
         /* The previous reconstruction still occupies latest_slot. Keep the
          * scheduled anchor refresh at each 16-picture group boundary. */
         context->previous_anchor_input = 1;
@@ -2332,6 +3023,58 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
     if (context->motion_q == 17u && refs.predictor)
         qp = disposable ? SVT_AV2_MIN(255, context->config.qp + 12) : (context->config.qp + context->video_anchor_qp) / 2;
     if (context->picture_qp) qp = context->picture_qp;
+    const int hidden_ref = refs.paired_role && refs.refresh_mask;
+    const char* camera_tail_q = getenv("SVT_AV2_INTER_CAMERA_TAIL_Q");
+    const int paired_camera = refs.projected_motion[0].zoom * refs.projected_motion[1].zoom < 0;
+    const int camera_tail = context->smooth_pyramid && camera_tail_q && !strcmp(camera_tail_q, "1") &&
+        (paired_camera || (refs.paired_role == SVT_AV2_HIDDEN_ANCHOR && refs.global_motion.zoom));
+    const int video_key = !refs.predictor && context->config.prediction_structure == SVT_AV2_PRED_LOW_DELAY_P;
+    const char* frame_shift = hidden_ref ? getenv("SVT_AV2_HIDDEN_Q_SHIFT") :
+        video_key ? getenv("SVT_AV2_KEY_Q_SHIFT") : NULL;
+    if (frame_shift) {
+        char* end = NULL;
+        const long bias = strtol(frame_shift, &end, 10);
+        const char* scope = hidden_ref ? getenv("SVT_AV2_HIDDEN_Q_SCOPE") : NULL;
+        const int root = refs.paired_role == SVT_AV2_HIDDEN_ANCHOR;
+        const int in_scope = !scope || !strcmp(scope, "all") || !strcmp(scope, root ? "root" : "inner");
+        if (in_scope && end != frame_shift && !*end && bias >= -32 && bias <= 48) {
+            const unsigned span = root ? lookahead_display(context) - context->pictures_encoded + 1u :
+                context->pyramid_span;
+            const int long_shift = hidden_ref && context->smooth_pyramid &&
+                (span > 16u || (camera_tail && span >= 8u)) ? 12 : 0;
+            const char* terminal_exposure = getenv("SVT_AV2_GOP_TERMINAL_EXPOSURE");
+            const int terminal_root = hidden_ref && root && span == 2u && context->smooth_pyramid &&
+                !refs.global_motion.zoom && anchor.source_q8 > 2u * 256u &&
+                terminal_exposure && !strcmp(terminal_exposure, "pair");
+            /* A short terminal root carries the next drawing's actual
+             * displays, so retain its normal lookahead Q on a drawing change. */
+            const int shift = terminal_root && bias > 0 ? 0 : (int)bias;
+            qp = SVT_AV2_MAX(1, SVT_AV2_MIN(255, qp + shift + long_shift));
+        }
+    }
+    const char* layer_q = getenv("SVT_AV2_TEMPORAL_Q");
+    if (context->adaptive_pyramid >= 3u && context->dual_ref_cadence && context->anchor_source_valid &&
+        refs.predictor && !refs.paired_role && anchor.source_q8 < 192u && layer_q && !strcmp(layer_q, "hold-ref")) {
+        /* A quiet sequential picture is already predicted by a retained
+         * drawing. Do not buy a finer reconstruction solely because the
+         * source-only lookahead expected a chain of consecutive refreshes. */
+        qp = SVT_AV2_MAX(qp, context->slot_qp[refs.reference_slot]);
+    }
+    if (refs.secondary_reference && refs.paired_role >= SVT_AV2_ONLY_MIDPOINT) {
+        const int camera_leaf = context->smooth_pyramid && !refs.refresh_mask && paired_camera &&
+            (context->pyramid_span > 16u || (camera_tail && context->pyramid_span >= 8u));
+        const int av1_layers = context->adaptive_pyramid == 3u && layer_q && !strcmp(layer_q, "av1-ref");
+        if (camera_leaf || av1_layers) {
+            /* SVT-AV1 CRF interpolates toward its leaf Q from the coarser
+             * reference. The AV2 leaf target maps the measured HD AC step. */
+            const int leaf_qp = SVT_AV2_MIN(255, context->config.qp + 33);
+            const int ref_qp = SVT_AV2_MAX(context->slot_qp[refs.reference_slot],
+                context->slot_qp[refs.secondary_slot]);
+            const int layer_qp = refs.refresh_mask ?
+                SVT_AV2_MAX(ref_qp, (ref_qp + leaf_qp + 1) / 2) : leaf_qp;
+            qp = SVT_AV2_MAX(qp, layer_qp);
+        }
+    }
     const uint32_t base_q_idx = (uint32_t)qp + (context->config.bit_depth == SVT_AV2_BIT_DEPTH_10 ? 48u : 0u);
     const int use_ccso_search = ccso_config_supported(&context->config) && width >= 8u && width <= 4096u &&
         height >= 8u && height <= 2160u && !(width & 7u) && !(height & 7u);
@@ -2358,21 +3101,52 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
     if (context->video_cdf && context->video_cdf->frame_header.deblock_y) {
         const SvtAv2FrameHeaderConfig* h=&context->video_cdf->frame_header;
         uint64_t edges,changed;
-        const SvtAv2Error filtered=svt_av2_deblock_luma_apply(&context->recon,context->coded_blocks,
-            context->coded_block_count,h->deblock_y,h->deblock_delta,h->deblock_delta_h,base_q_idx,&edges,&changed);
+        const SvtAv2Error filtered=svt_av2_deblock_luma_columns(&context->recon,context->coded_blocks,
+            context->coded_block_count,h->deblock_y,h->deblock_delta,h->deblock_delta_h,base_q_idx,
+            h->sb_qindex,0u,&edges,&changed);
         if (filtered) { context->fatal_error=1; return filtered; }
     }
-    if (context->video_cdf && context->video_cdf->frame_header.gdf_code) {
-        uint16_t* guide = svt_av2_gdf_copy_luma(&context->recon);
-        const uint32_t distance = SVT_AV2_MAX(refs.ref_distance[0], refs.ref_distance[1]);
-        uint32_t* code=&context->video_cdf->frame_header.gdf_code;
-        const char* search=getenv("SVT_AV2_GDF_SEARCH");
-        SvtAv2Error filtered=guide ? SVT_AV2_ERROR_NONE : SVT_AV2_ERROR_OUT_OF_MEMORY;
-        if (!filtered && search && !strcmp(search,"sampled"))
-            filtered=svt_av2_gdf_select(&context->recon,&context->frame_source,guide,base_q_idx,distance,code);
-        if (!filtered && *code)
-            filtered=svt_av2_gdf_luma(&context->recon,guide,guide,base_q_idx,*code,distance,1u);
+    if (context->video_cdf) {
+        SvtAv2FrameHeaderConfig* h=&context->video_cdf->frame_header;
+        uint16_t* deblocked=NULL;
+        uint16_t** boundary=h->gdf_code || h->enable_pc_wiener ? &deblocked : NULL;
+        SvtAv2Error filtered=SVT_AV2_ERROR_NONE;
+        if (h->video_ccso && h->inter_frame) {
+            const char* mode = getenv("SVT_AV2_VIDEO_CCSO");
+            if (video_ccso_enabled(mode)) filtered = video_ccso_select(context, mode);
+        }
+        if (!filtered && h->enable_cdef && h->inter_frame && context->video_cdef < 0 && !retain_reference) {
+            const uint32_t q=(uint32_t)svt_av2_quant_qlookup((int)base_q_idx) >> (h->bit_depth - 8u + 3u);
+            filtered=svt_av2_cdef_luma_auto(&context->recon,&context->frame_source,q,
+                context->rd_stats.lambda_q8,-context->video_cdef,&h->cdef_primary,boundary);
+            fprintf(stderr,"P_CDEF frame=%u strength=%u\n",context->pictures_encoded,h->cdef_primary);
+        } else if (!filtered && h->cdef_primary) {
+            filtered=svt_av2_cdef_luma_apply(&context->recon,h->cdef_primary,boundary);
+        }
+        uint16_t* guide = !filtered && (h->gdf_code || h->enable_pc_wiener) ?
+            svt_av2_gdf_copy_luma(&context->recon) : NULL;
+        if (!filtered && (h->gdf_code || h->enable_pc_wiener) && !guide)
+            filtered = SVT_AV2_ERROR_OUT_OF_MEMORY;
+#if M6_PC_WIENER
+        if (!filtered && h->enable_pc_wiener) {
+            const char* mode = getenv("SVT_AV2_VIDEO_RESTORATION");
+            filtered = video_pc_wiener(context, guide, deblocked, base_q_idx,
+                mode && (!strcmp(mode, "pc-auto-ref") || !strcmp(mode, "pc-auto-all")));
+            fprintf(stderr, "P_RESTORATION hint=%u unit=%u\n", h->order_hint,
+                h->pc_wiener_unit ? h->pc_wiener_unit : 256u);
+        }
+#endif
+        if (!filtered && h->gdf_code) {
+            const uint32_t distance=SVT_AV2_MAX(refs.ref_distance[0],refs.ref_distance[1]);
+            const char* search=getenv("SVT_AV2_GDF_SEARCH");
+            if (search && !strcmp(search,"sampled"))
+                filtered=svt_av2_gdf_select(&context->recon,&context->frame_source,guide,deblocked,
+                    base_q_idx,distance,&h->gdf_code);
+            if (!filtered && h->gdf_code)
+                filtered=svt_av2_gdf_luma(&context->recon,guide,deblocked,base_q_idx,h->gdf_code,distance,1u);
+        }
         free(guide);
+        free(deblocked);
         if (filtered != SVT_AV2_ERROR_NONE) { context->fatal_error = 1; return filtered; }
     }
     size_t stream_size = 0;
@@ -2519,7 +3293,8 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
     const int overlay_midpoint = disposable && (context->adaptive_pyramid ||
         ((context->motion_q == 17u || context->motion_q == 19u) && lookahead_display(context) < context->pictures_encoded));
     const int sequential_hold = context->adaptive_pyramid && !refs.paired_role && refs.predictor &&
-        (lookahead_display(context) & (context->display_all_slots && context->adaptive_pyramid == 3u ? 15u : 7u)) &&
+        (lookahead_display(context) & (context->display_all_slots &&
+            (context->adaptive_pyramid == 3u || context->smooth_pyramid) ? 15u : 7u)) &&
         (context->display_all_slots || anchor.source_q8 < 2u*256u);
     const int displayed_anchor = context->motion_q >= 16u && context->motion_q != 20u && context->pictures_encoded > context->anchor_display &&
         lookahead_display(context) == context->pictures_encoded;
@@ -2527,9 +3302,42 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
         context->held_pictures < (context->motion_q >= 8u ? 31u : 8u) &&
         (context->motion_q >= 8u || context->pictures_encoded != 4u) && anchor.source_q8 < 2u * 256u)) {
         int reuse=0;
-        SvtAv2Error e=select_reference_display(context,stream_size,overlay_midpoint,&refs,&reuse);
+        const int quiet = sequential_hold && context->dual_ref_cadence &&
+            context->anchor_source_valid && anchor.source_q8 < 192u;
+        SvtAv2Error e=select_reference_display(context,stream_size,overlay_midpoint,&refs,quiet,&reuse);
         if (e) { context->fatal_error=1; return e; }
         if (reuse) return SVT_AV2_ERROR_NONE;
+    }
+    const char* leaf_cdf = getenv("SVT_AV2_INTER_CAMERA_LEAF_CDF");
+    if (leaf_cdf && !strcmp(leaf_cdf, "dual") && disposable && !refs.slot_mask &&
+        refs.secondary_reference && cdf && !cdf->frame_header.allow_ref_frame_mvs &&
+        refs.ref_distance[0] == refs.ref_distance[1] && refs.ref_distance[0] <= 2u &&
+        cdf->frame_header.global_motion[0].zoom * cdf->frame_header.global_motion[1].zoom < 0) {
+        const uint32_t slot = refs.secondary_slot;
+        if (refs.secondary_reference->valid && cdf->slot_frame[slot] == (int64_t)refs.secondary_reference->frame_index) {
+            const size_t capacity = stream_size + 16u;
+            uint8_t* alternate = malloc(capacity);
+            if (alternate) {
+                SvtAv2FrameHeaderConfig header = cdf->frame_header;
+                header.primary_model_rank = 1u;
+                header.primary_models = &cdf->slots[slot];
+                size_t size;
+                /* This frame exports no reference or CDF. Reuse the checked
+                 * RD model buffer to price identical blocks under rank one. */
+                const int err = svt_av2_encode_packet_video_models(&header, lookahead_display(context),
+                    context->coded_blocks, context->coded_block_count, context->coded_modes,
+                    context->coded_block_count / 3u, alternate, capacity, &size, &cdf->rd_end);
+                if (!err && size && size < stream_size) {
+                    if (cdf->trace)
+                        fprintf(stderr, "camera_leaf_cdf hint=%u original=%zu alternate=%zu\n",
+                            header.order_hint, stream_size, size);
+                    memcpy(context->packet, alternate, size);
+                    stream_size = size;
+                    cdf_seed_frame = (int64_t)refs.secondary_reference->frame_index;
+                }
+                free(alternate);
+            }
+        }
     }
     SVT_AV2_IP_START(profile_dpb);
     SvtAv2Error ref_status = SVT_AV2_ERROR_NONE;
@@ -2545,6 +3353,8 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
             context->previous_anchor_display = context->anchor_display;
             context->latest_slot = (uint8_t)refs.refresh_slot;
             context->pyramid_span = (uint8_t)(lookahead_display(context)-context->pictures_encoded+1u);
+            context->camera_pyramid = refs.paired_role == SVT_AV2_HIDDEN_ANCHOR && context->video_cdf &&
+                context->video_cdf->frame_header.global_motion[0].zoom != 0;
             context->anchor_display = lookahead_display(context);
         }
     } else if (context->motion_q >= 18u && refs.predictor && !disposable) {
@@ -2571,7 +3381,10 @@ static SvtAv2Error encode_pending_frame(SvtAv2EncoderContext* context) {
         if (ref_status == SVT_AV2_ERROR_NONE) ref_status = svt_av2_reference_commit(&context->reference);
     }
     SVT_AV2_IP_START(profile_publish);
+    if (ref_status == SVT_AV2_ERROR_NONE && cdf && cdf->tmvp)
+        ref_status = commit_video_tmvp(context, &refs);
     if (ref_status != SVT_AV2_ERROR_NONE) { context->fatal_error = 1; return ref_status; }
+    if (context->motion_q == 20u && !disposable) context->slot_qp[refs.refresh_slot] = (uint8_t)qp;
     if (context->motion_q >= 13u && context->motion_q != 20u && refs.predictor && !disposable && !inner_anchor) {
         context->previous_anchor_display = context->anchor_display;
         context->tree_full = lookahead_display(context) == context->pictures_encoded+3u;
@@ -2685,6 +3498,7 @@ static int collect_coefficients(void* user, uint32_t plane,
     entry->width = block->w; entry->height = block->h;
     entry->qcoeff = context->coded_coeffs + context->coded_coeff_count;
     entry->tx_type = 0u;
+    entry->tx_partition = SVT_AV2_TX_PART_NONE;
     entry->mrl = 0u;
     entry->intra_mode = plane == 0u ? (uint8_t)context->m5_last_intra_mode : 0u;
     memcpy(context->coded_coeffs + context->coded_coeff_count, scratch->qcoeff, count * sizeof(int32_t));
@@ -2700,8 +3514,8 @@ static int collect_inter_coefficients(void* user, const SvtAv2InterBlockResult* 
     if (result->plane == 0u) {
         c->m5_last_intra_mode = result->intra_mode;
         SvtAv2TileBlockMode* m = c->coded_modes + c->coded_block_count / 3u;
-        m->is_inter = result->mode == SVT_AV2_BLOCK_SINGLE_INTER;
-        m->mv_x = result->mv.mv_x; m->mv_y = result->mv.mv_y;
+        *m = (SvtAv2TileBlockMode){.is_inter = result->mode == SVT_AV2_BLOCK_SINGLE_INTER,
+                                  .mv_x = result->mv.mv_x, .mv_y = result->mv.mv_y};
     }
     return collect_coefficients(user, result->plane, &result->block, scratch, result->all_zero);
 }
@@ -2783,9 +3597,14 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
     }
     const int qm_is_p = context->config.prediction_structure == SVT_AV2_PRED_LOW_DELAY_P &&
         context->pictures_encoded != 0u;
+    const int hidden_p = qm_is_p && refs->paired_role && refs->refresh_mask;
     const char* prune = getenv("SVT_AV2_AC_PRUNE");
-    context->path_state.ac_prune = prune && !strcmp(prune, "strong") ? 3u :
-        prune && !strcmp(prune, "medium") ? 2u : prune && !strcmp(prune, "mild") ? 1u : 0u;
+    const char* prune_scope = prune ? getenv("SVT_AV2_AC_PRUNE_SCOPE") : NULL;
+    const int prune_picture = !prune_scope || !strcmp(prune_scope, "all") ||
+        !strcmp(prune_scope, qm_is_p ? "p" : "key") || (qm_is_p &&
+        !strcmp(prune_scope, hidden_p ? "hidden" : "shown"));
+    context->path_state.ac_prune = !prune_picture || !prune ? 0u : !strcmp(prune, "strong") ? 3u :
+        !strcmp(prune, "medium") ? 2u : !strcmp(prune, "mild") ? 1u : 0u;
     const char* fp_round = getenv("SVT_AV2_FP_ROUND");
     context->path_state.matrix_rounding = fp_round ?
         (!strcmp(fp_round, "scan") ? 2u : !strcmp(fp_round, "matrix")) : 0u;
@@ -2797,6 +3616,17 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
     if (qm_is_p && context->inter_qm_curve && context->path_state.qm_level)
         zen_matrix_levels((int)base_q_idx,context->uv_delta_q,&context->path_state.qm_level,
                           &context->path_state.qm_uv_level);
+    const char* p_luma_qm = refs->predictor && context->path_state.qm_level ?
+        getenv("SVT_AV2_VIDEO_QM_LUMA") : NULL;
+    if (p_luma_qm) {
+        const uint32_t level = !strcmp(p_luma_qm, "4") ? 4u : !strcmp(p_luma_qm, "8") ? 8u :
+            !strcmp(p_luma_qm, "12") ? 12u : 0u;
+        if (level && level != context->path_state.qm_level) {
+            if (!context->path_state.qm_uv_level)
+                context->path_state.qm_uv_level = context->path_state.qm_level;
+            context->path_state.qm_level = level;
+        }
+    }
 #if SVT_AV2_EXPERIMENTAL_DCT64_MATCH
     const char* dct64_scope = getenv("SVT_AV2_DCT64_MATCH");
     const int dct64_p = context->config.prediction_structure == SVT_AV2_PRED_LOW_DELAY_P &&
@@ -2867,14 +3697,57 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
         rd.frame_header.multi_frame = !context->config.still_picture;
         rd.frame_header.inter_frame = context->config.prediction_structure == SVT_AV2_PRED_LOW_DELAY_P &&
             context->pictures_encoded != 0u;
+        const char* global = getenv("SVT_AV2_VIDEO_GLOBAL_ZOOM");
+        rd.frame_header.enable_global_motion = context->video_cdf && global && !strcmp(global, "1");
+        if (rd.frame_header.inter_frame && rd.rd_lambda_model) {
+            const char* scale = getenv("SVT_AV2_INTER_LAMBDA_SCALE");
+            const char* scope = getenv("SVT_AV2_INTER_LAMBDA_SCOPE");
+            const int reference_p = refs->refresh_mask || !refs->dual_ref;
+            const long percent = scale ? strtol(scale, NULL, 10) : 0;
+            const unsigned span = refs->paired_role == SVT_AV2_HIDDEN_ANCHOR ?
+                lookahead_display(context) - context->pictures_encoded + 1u : context->pyramid_span;
+            const int short_camera = context->smooth_pyramid && span && span < 16u &&
+                (refs->global_motion.zoom || (refs->paired_role && context->camera_pyramid));
+            const int camera_scope = scope && !strcmp(scope, "short-camera-outer");
+            const int camera_outer = camera_scope && context->smooth_pyramid && span > 16u &&
+                refs->paired_role == SVT_AV2_HIDDEN_ANCHOR && refs->global_motion.zoom;
+            const int in_scope = !scope || !strcmp(scope, "all") ||
+                !strcmp(scope, reference_p ? "reference" : "leaf") || (hidden_p && !strcmp(scope, "hidden")) ||
+                (short_camera && (!strcmp(scope, "short-camera") || camera_scope)) || camera_outer;
+            if (in_scope && percent >= 50 && percent <= 250)
+                rd.rd_lambda_scale = camera_outer ? (100u + (uint32_t)percent) / 2u : (uint32_t)percent;
+            const char* display_scale = (short_camera || (context->smooth_pyramid && context->camera_pyramid)) &&
+                refs->secondary_reference && !refs->refresh_mask &&
+                refs->ref_distance[0] <= 2u && refs->ref_distance[1] <= 2u &&
+                refs->projected_motion[0].zoom * refs->projected_motion[1].zoom < 0 ?
+                getenv("SVT_AV2_INTER_CAMERA_DISPLAY_LAMBDA_SCALE") : NULL;
+            if (display_scale) {
+                char* end;
+                const long display_percent = strtol(display_scale, &end, 10);
+                /* Near midpoints also occur within a longer reference tree. */
+                const int in_display_scope = (*end == '\0' && short_camera) || !strcmp(end, "-near");
+                if (end != display_scale && in_display_scope && display_percent >= 50 && display_percent <= 250)
+                    rd.rd_lambda_scale = (uint32_t)display_percent;
+            }
+        }
         rd.frame_header.mv_half = motion_precision(rd.motion_optimization);
         rd.frame_header.sharp_filter = rd.frame_header.inter_frame && rd.motion_optimization >= 4u;
         const char* range = getenv("SVT_AV2_ME_RANGE");
-        rd.frame_header.wide_motion = context->video_cdf && rd.frame_header.mv_half == 2u && range ?
-            (!strcmp(range, "63") ? 2u : (unsigned)!strcmp(range, "31")) : 0u;
+        if (context->video_cdf && rd.frame_header.mv_half == 2u && range) {
+            char* end;
+            const double pixels = strtod(range, &end);
+            if (*end == '\0' && pixels >= 8.0 && pixels <= 63.0)
+                rd.frame_header.wide_motion = (uint32_t)(8.0 * pixels + 0.5);
+        }
         const char* filter = getenv("SVT_AV2_VIDEO_INTERPOLATION");
-        rd.frame_header.regular_filter = context->video_cdf && rd.frame_header.mv_half == 2u &&
-            filter && !strcmp(filter, "regular");
+        if (context->video_cdf && rd.frame_header.mv_half == 2u && filter) {
+            rd.inter_smooth_search = !strcmp(filter, "switchable-all") ? 2u :
+                !strcmp(filter, "switchable-smooth") ? 1u : 0u;
+            rd.frame_header.regular_filter = rd.inter_smooth_search || !strcmp(filter, "regular") || !strcmp(filter, "switchable") ||
+                !strcmp(filter, "switchable-regular");
+            rd.frame_header.switchable_filter = rd.inter_smooth_search || !strcmp(filter, "switchable") ||
+                !strcmp(filter, "switchable-regular") || !strcmp(filter, "switchable-sharp");
+        }
         rd.inter_skip_search = rd.frame_header.inter_frame ? context->inter_skip_search : 0u;
         rd.inter_fine = rd.frame_header.inter_frame ? context->inter_fine : 0u;
         rd.inter_tail = rd.frame_header.inter_frame ? context->inter_tail : 0u;
@@ -2887,21 +3760,77 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
         rd.frame_header.inter_intra_search = rd.frame_header.inter_frame && context->video_cdf &&
             inter_intra ? (!strcmp(inter_intra,"all-blocks") ? 2u : !strcmp(inter_intra,"directional")) : 0u;
         rd.frame_header.pyramid_slots = context->motion_q == 20u ? (context->adaptive_pyramid > 2u ? context->adaptive_pyramid+2u : 4u) : 0u;
+        const char* short_refresh = getenv("SVT_AV2_VIDEO_SHORT_REFRESH");
+        rd.frame_header.short_refresh = rd.frame_header.pyramid_slots && short_refresh && !strcmp(short_refresh, "1");
+        const char* drl_reorder = getenv("SVT_AV2_DRL_REORDER");
+        if (rd.frame_header.multi_frame && context->config.motion_optimization == 5u && drl_reorder)
+            rd.frame_header.drl_reorder = !strcmp(drl_reorder, "always") ? 2u :
+                !strcmp(drl_reorder, "constraint");
+        const char* refmvbank = getenv("SVT_AV2_VIDEO_REFMVBANK");
+        rd.frame_header.enable_refmvbank = rd.frame_header.multi_frame &&
+            context->config.motion_optimization == 5u && refmvbank && !strcmp(refmvbank, "1");
+        const char* same_ref = getenv("SVT_AV2_VIDEO_SAME_REF");
+        if (rd.frame_header.multi_frame && context->config.motion_optimization == 5u && same_ref) {
+            if (!strcmp(same_ref, "1") || !strcmp(same_ref, "signal-1")) rd.frame_header.num_same_ref_compound = 1u;
+            else if (!strcmp(same_ref, "2") || !strcmp(same_ref, "signal-2")) rd.frame_header.num_same_ref_compound = 2u;
+            rd.same_ref_search = rd.frame_header.inter_frame && !refs->secondary_reference &&
+                rd.frame_header.num_same_ref_compound && same_ref[1] == '\0';
+        }
+        const char* bawp = getenv("SVT_AV2_VIDEO_BAWP");
+        if (rd.frame_header.multi_frame && context->config.motion_optimization == 5u && bawp) {
+            rd.frame_header.video_bawp = !strcmp(bawp, "rd") ? 6u : !strcmp(bawp, "chroma") ? 5u :
+                !strcmp(bawp, "scale-high") ? 4u : !strcmp(bawp, "scale-low") ? 3u :
+                !strcmp(bawp, "implicit") ? 2u : !strcmp(bawp, "signal");
+            memcpy(rd.motion_distance, refs->ref_distance, sizeof(rd.motion_distance));
+        }
         rd.frame_header.secondary_slot = refs->secondary_slot;
         const char* aq = getenv("SVT_AV2_VIDEO_AQ");
-        if (refs->predictor && context->video_cdf && aq && !strcmp(aq,"variance")) {
+        const uint16_t* temporal_weights = aq && !strcmp(aq,"temporal") ? rd.sb_lambda_weights : NULL;
+        if (refs->predictor && context->video_cdf && aq && (!strcmp(aq,"variance") || temporal_weights)) {
             SvtAv2VideoCdfState* bank = context->video_cdf;
             const size_t count = ((width+63u)/64u)*(size_t)((height+63u)/64u);
-            if (bank->video_qindex_count != count) {
-                uint16_t* map = (uint16_t*)realloc(bank->video_qindex,count*sizeof(*map));
-                if (!map) return SVT_AV2_ERROR_OUT_OF_MEMORY;
-                bank->video_qindex = map;
-                bank->video_qindex_count = count;
+            size_t first_weighted_sb = 0u;
+            while (temporal_weights && first_weighted_sb < count &&
+                   !svt_av2_rd_temporal_qdelta(temporal_weights[first_weighted_sb]))
+                ++first_weighted_sb;
+            if (first_weighted_sb < count) {
+                if (bank->video_qindex_count != count) {
+                    uint16_t* map = (uint16_t*)realloc(bank->video_qindex,count*sizeof(*map));
+                    if (!map) return SVT_AV2_ERROR_OUT_OF_MEMORY;
+                    bank->video_qindex = map;
+                    bank->video_qindex_count = count;
+                }
+                rd.sb_qindex = bank->video_qindex;
+                rd.frame_header.sb_qindex = rd.sb_qindex;
             }
-            rd.sb_qindex = bank->video_qindex;
-            rd.frame_header.sb_qindex = rd.sb_qindex;
         }
+#if M6_PC_WIENER
+        const char* restoration = getenv("SVT_AV2_VIDEO_RESTORATION");
+        if (context->video_cdf && rd.frame_header.multi_frame && restoration &&
+            rd.frame_header.chroma_format == SVT_AV2_CHROMA_420 && !(width & 7u) && !(height & 7u) &&
+            width <= 4096u && height <= 2160u) {
+            const int use_all = !strcmp(restoration, "pc-all") || !strcmp(restoration, "pc-auto-all");
+            const int use_ref = !strcmp(restoration, "pc-ref") || !strcmp(restoration, "pc-auto-ref");
+            rd.frame_header.video_restoration = use_all || use_ref || !strcmp(restoration, "signal");
+            rd.frame_header.enable_pc_wiener = refs->predictor && !rd.sb_qindex &&
+                (use_all || (use_ref && video_frame_refreshes(&rd.frame_header)));
+            const char* unit = getenv("SVT_AV2_VIDEO_RESTORATION_UNIT");
+            if (rd.frame_header.enable_pc_wiener && unit)
+                rd.frame_header.pc_wiener_unit = !strcmp(unit, "64") ? 64u : !strcmp(unit, "128") ? 128u : 256u;
+        }
+#endif
+        rd.camera_pyramid = context->smooth_pyramid && refs->paired_role &&
+            (refs->paired_role == SVT_AV2_HIDDEN_ANCHOR ? refs->global_motion.zoom != 0 : context->camera_pyramid);
         rd.secondary_reference = refs->secondary_reference;
+        memcpy(rd.projected_motion, refs->projected_motion, sizeof(rd.projected_motion));
+        if (rd.frame_header.enable_global_motion && !refs->secondary_reference && !rd.frame_header.drl_reorder &&
+            !rd.frame_header.enable_refmvbank && !rd.frame_header.num_same_ref_compound &&
+            !rd.frame_header.video_interintra && !rd.frame_header.video_bawp &&
+            !rd.frame_header.flex_mv_precision && !rd.frame_header.video_amvd) {
+            rd.frame_header.global_motion[0] = refs->global_motion;
+            if (!refs->paired_role && rd.frame_header.global_motion[0].zoom)
+                rd.camera_pyramid = 1;
+        }
         const char* motion_profile = getenv("SVT_AV2_MOTION_Q");
         const char* compound_refs = getenv("SVT_AV2_COMPOUND_REFS");
         const int bidirectional_anchor = compound_refs && !strcmp(compound_refs,"anchors") &&
@@ -2919,7 +3848,126 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
             rd.frame_header.ref_distance[0] = refs->ref_distance[0];
             rd.frame_header.ref_distance[1] = refs->ref_distance[1];
         }
+        const char* skip_mode = getenv("SVT_AV2_VIDEO_SKIP_MODE");
+        if (refs->predictor && context->video_cdf && rd.frame_header.mv_half == 2u && skip_mode) {
+            if (!refs->secondary_reference)
+                rd.frame_header.skip_mode = !strcmp(skip_mode, "zero") ||
+                    !strcmp(skip_mode, "signal") || !strcmp(skip_mode, "force-zero") ||
+                    !strcmp(skip_mode, "residual") || !strcmp(skip_mode, "rd");
+            else if (rd.frame_header.compound_average == 2u && equidistant)
+                rd.frame_header.skip_mode = !strcmp(skip_mode, "pair-zero") ||
+                    !strcmp(skip_mode, "pair-signal") || !strcmp(skip_mode, "pair-force-zero") ||
+                    !strcmp(skip_mode, "pair-residual") || !strcmp(skip_mode, "pair-rd") ||
+                    !strcmp(skip_mode, "pair-moving");
+        }
         rd.frame_header.order_hint = context->pictures_encoded & 255u;
+        const char* inter_ist = getenv("SVT_AV2_VIDEO_INTER_IST");
+        const char* inter_ddt = getenv("SVT_AV2_VIDEO_INTER_DDT");
+        rd.frame_header.enable_inter_ddt = rd.frame_header.multi_frame && inter_ddt && !strcmp(inter_ddt, "1");
+        if (rd.frame_header.multi_frame && inter_ist) {
+            if (!strcmp(inter_ist, "signal")) rd.frame_header.video_inter_ist = 1u;
+            else if (!strcmp(inter_ist, "rd")) rd.frame_header.video_inter_ist = 2u;
+            else if (!strcmp(inter_ist, "type1")) rd.frame_header.video_inter_ist = 3u;
+            else if (!strcmp(inter_ist, "type2")) rd.frame_header.video_inter_ist = 4u;
+            else if (!strcmp(inter_ist, "type3")) rd.frame_header.video_inter_ist = 5u;
+        }
+        const char* cctx = getenv("SVT_AV2_VIDEO_CCTX");
+        if (rd.frame_header.multi_frame && cctx) {
+            if (!strcmp(cctx, "signal")) rd.frame_header.video_cctx = 1u;
+            else if (!strcmp(cctx, "rd")) rd.frame_header.video_cctx = 2u;
+            else if (cctx[0] >= '1' && cctx[0] <= '6' && !cctx[1])
+                rd.frame_header.video_cctx = (uint32_t)(cctx[0] - '1') + 3u;
+        }
+        const char* interintra = getenv("SVT_AV2_VIDEO_INTERINTRA");
+        if (rd.frame_header.multi_frame && interintra) {
+            if (!strcmp(interintra, "signal")) rd.frame_header.video_interintra = 1u;
+            else if (!strcmp(interintra, "rd")) rd.frame_header.video_interintra = 2u;
+            else if (!strcmp(interintra, "dc")) rd.frame_header.video_interintra = 3u;
+            else if (!strcmp(interintra, "v")) rd.frame_header.video_interintra = 4u;
+            else if (!strcmp(interintra, "h")) rd.frame_header.video_interintra = 5u;
+            else if (!strcmp(interintra, "smooth")) rd.frame_header.video_interintra = 6u;
+        }
+        const char* masked = getenv("SVT_AV2_VIDEO_MASKED_COMPOUND");
+        if (rd.frame_header.multi_frame && masked) {
+            if (!strcmp(masked, "signal")) rd.frame_header.video_masked_compound = 1u;
+            else if (!strcmp(masked, "d38")) rd.frame_header.video_masked_compound = 2u;
+            else if (!strcmp(masked, "d38i")) rd.frame_header.video_masked_compound = 3u;
+            else if (!strcmp(masked, "rd")) rd.frame_header.video_masked_compound = 4u;
+        }
+        const char* wedge = getenv("SVT_AV2_VIDEO_WEDGE");
+        if (rd.frame_header.multi_frame && wedge) {
+            static const uint16_t angles[SVT_AV2_WEDGE_ANGLES] = {
+                0u, 14u, 27u, 45u, 63u, 90u, 117u, 135u, 153u, 166u,
+                180u, 194u, 207u, 225u, 243u, 270u, 297u, 315u, 333u, 346u,
+            };
+            if (!strcmp(wedge, "rd")) rd.inter_wedge = (1u << 0u) | (1u << 3u) | (1u << 5u);
+            else if (!strcmp(wedge, "all")) rd.inter_wedge = (1u << SVT_AV2_WEDGE_ANGLES) - 1u;
+            else {
+                for (const char* start = wedge; ; ) {
+                    char* end;
+                    const unsigned long degrees = strtoul(start, &end, 10);
+                    uint32_t angle = 0u;
+                    while (angle < SVT_AV2_WEDGE_ANGLES && degrees != angles[angle]) ++angle;
+                    if (end == start || (*end && *end != ',') || angle == SVT_AV2_WEDGE_ANGLES) {
+                        rd.inter_wedge = 0u;
+                        break;
+                    }
+                    rd.inter_wedge |= 1u << angle;
+                    if (!*end) break;
+                    start = end + 1;
+                }
+            }
+            if (rd.inter_wedge && !rd.frame_header.video_masked_compound)
+                rd.frame_header.video_masked_compound = 1u;
+        }
+        const char* cwp = getenv("SVT_AV2_VIDEO_CWP");
+        if (rd.frame_header.multi_frame && cwp) {
+            if (!strcmp(cwp, "signal")) rd.frame_header.video_cwp = 1u;
+            else if (!strcmp(cwp, "rd")) rd.frame_header.video_cwp = 2u;
+            else if (!strcmp(cwp, "w12")) rd.frame_header.video_cwp = 3u;
+            else if (!strcmp(cwp, "w4")) rd.frame_header.video_cwp = 4u;
+            else if (!strcmp(cwp, "w10")) rd.frame_header.video_cwp = 5u;
+            else if (!strcmp(cwp, "w6")) rd.frame_header.video_cwp = 6u;
+        }
+        const char* flex_mv = getenv("SVT_AV2_VIDEO_MV_PRECISION");
+        if (rd.frame_header.multi_frame && flex_mv) {
+            if (!strcmp(flex_mv, "signal")) rd.frame_header.flex_mv_precision = 1u;
+            else if (!strcmp(flex_mv, "integer")) rd.frame_header.flex_mv_precision = 2u;
+        }
+        const char* inter_screen = getenv("SVT_AV2_VIDEO_SCREEN_TOOLS");
+        rd.frame_header.disable_inter_screen = rd.frame_header.inter_frame && rd.frame_header.mv_half &&
+            inter_screen && !strcmp(inter_screen, "off");
+        const char* mvd_sign = getenv("SVT_AV2_VIDEO_MVD_SIGN");
+        rd.frame_header.enable_mvd_sign_derive = rd.frame_header.multi_frame &&
+            context->config.motion_optimization == 5u && mvd_sign && !strcmp(mvd_sign, "1");
+        const char* amvd = getenv("SVT_AV2_VIDEO_AMVD");
+        if (rd.frame_header.multi_frame && amvd) {
+            if (!strcmp(amvd, "signal")) rd.frame_header.video_amvd = 1u;
+            else if (!strcmp(amvd, "axis")) rd.frame_header.video_amvd = 2u;
+            else if (!strcmp(amvd, "rd")) rd.frame_header.video_amvd = 3u;
+        }
+        const char* drl_bits = getenv("SVT_AV2_VIDEO_DRL_BITS");
+        if (rd.frame_header.multi_frame && drl_bits && drl_bits[0] >= '2' && drl_bits[0] <= '5' &&
+            drl_bits[1] == '\0')
+            rd.frame_header.max_drl_bits_minus_one = (uint32_t)(drl_bits[0] - '1');
+        const char* parity = getenv("SVT_AV2_VIDEO_PARITY");
+        if (rd.frame_header.multi_frame && parity) {
+            const int all_p = !strcmp(parity, "p");
+            const int ref_p = !strcmp(parity, "ref");
+            rd.frame_header.video_parity_hiding = all_p || ref_p || !strcmp(parity, "signal");
+            rd.frame_header.allow_parity_hiding = rd.frame_header.inter_frame && (all_p || (ref_p && refs->refresh_mask));
+        }
+        const char* tcq = getenv("SVT_AV2_VIDEO_TCQ");
+        if (rd.frame_header.multi_frame && tcq) {
+            const int greedy = !strcmp(tcq, "greedy");
+            const int trellis = !strcmp(tcq, "trellis");
+            const int all_p = greedy || trellis || !strcmp(tcq, "p");
+            const int ref_p = !strcmp(tcq, "ref");
+            rd.frame_header.video_tcq = all_p || ref_p || !strcmp(tcq, "signal");
+            rd.frame_header.use_tcq = rd.frame_header.inter_frame && (all_p || (ref_p && refs->refresh_mask));
+            rd.tcq_search = rd.frame_header.use_tcq ? 2u * trellis + greedy : 0u;
+            if (rd.frame_header.use_tcq) rd.frame_header.allow_parity_hiding = 0u;
+        }
         if (context->motion_q >= 13u) {
             const uint32_t pts = lookahead_display(context);
             rd.frame_header.order_hint_bits = context->order_hint_bits;
@@ -2944,7 +3992,42 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
         rd.frame_header.bit_depth = (uint32_t)context->config.bit_depth;
         rd.frame_header.chroma_format = (uint32_t)context->config.chroma_format;
         rd.frame_header.m5_intra_modes = context->config.intra_mode_selection;
+        if (rd.frame_header.enable_global_motion && rd.frame_header.compound_average == 2u &&
+            rd.frame_header.mv_half == 2u && rd.frame_header.chroma_format == SVT_AV2_CHROMA_420 &&
+            !rd.frame_header.drl_reorder && !rd.frame_header.enable_refmvbank &&
+            !rd.frame_header.num_same_ref_compound && !rd.frame_header.video_bawp &&
+            !rd.frame_header.flex_mv_precision && !rd.frame_header.video_amvd &&
+            !rd.frame_header.video_cwp && !rd.frame_header.video_masked_compound &&
+            refs->projected_motion[0].zoom * refs->projected_motion[1].zoom < 0)
+            memcpy(rd.frame_header.global_motion, refs->projected_motion, sizeof(rd.frame_header.global_motion));
+        const char* camera_skip = getenv("SVT_AV2_INTER_CAMERA_SKIP");
+        const int group_camera_skip = rd.frame_header.skip_mode && rd.camera_pyramid &&
+            rd.frame_header.global_motion[0].zoom * rd.frame_header.global_motion[1].zoom < 0 &&
+            camera_skip && !strcmp(camera_skip, "group-rd");
+        rd.frame_header.camera_skip = group_camera_skip ? 2u :
+            rd.frame_header.skip_mode && context->smooth_pyramid && context->pyramid_span > 16u &&
+            !refs->refresh_mask && rd.frame_header.global_motion[1].zoom && camera_skip &&
+            (!strcmp(camera_skip, "1") || !strcmp(camera_skip, "rd"));
+        if (rd.frame_header.camera_skip && !strcmp(camera_skip, "rd"))
+            rd.frame_header.camera_skip = 2u;
         rd.frame_header.entropy_adaptation = context->config.entropy_adaptation;
+        const char* tx_partition = getenv("SVT_AV2_VIDEO_TX_PARTITION");
+        const int terminal_root_tx = rd.frame_header.inter_frame && rd.frame_header.entropy_adaptation &&
+            tx_partition && !strcmp(tx_partition, "terminal-root") && context->smooth_pyramid &&
+            refs->paired_role == SVT_AV2_HIDDEN_ANCHOR && !refs->secondary_reference &&
+            !refs->global_motion.zoom && refs->ref_distance[0] == 2u;
+        if (rd.frame_header.inter_frame && rd.frame_header.entropy_adaptation && tx_partition) {
+            if (!strcmp(tx_partition, "split"))
+                rd.inter_tx_partitions = 1u << SVT_AV2_TX_PART_SPLIT;
+            else if (!strcmp(tx_partition, "horizontal"))
+                rd.inter_tx_partitions = 1u << SVT_AV2_TX_PART_HORZ;
+            else if (!strcmp(tx_partition, "vertical"))
+                rd.inter_tx_partitions = 1u << SVT_AV2_TX_PART_VERT;
+            else if (!strcmp(tx_partition, "rd") || terminal_root_tx)
+                rd.inter_tx_partitions = (1u << SVT_AV2_TX_PART_SPLIT) |
+                    (1u << SVT_AV2_TX_PART_HORZ) | (1u << SVT_AV2_TX_PART_VERT);
+            rd.frame_header.tx_part_select = rd.inter_tx_partitions != 0u || !strcmp(tx_partition, "signal");
+        }
         rd.frame_header.enable_intra_ist = context->intra_ist_scope != 0u;
         rd.frame_header.uv_delta_q = context->uv_delta_q;
         rd.frame_header.qm_level = context->path_state.qm_level;
@@ -2954,23 +4037,39 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
             rd.frame_header.enable_gdf = 1u;
             rd.frame_header.gdf_code = rd.frame_header.inter_frame ? (context->gdf_inter ? 8u : 0u) : gdf_key_code(context);
         }
-        /* M6.13: skip_mode. Opt-in via SVT_AV2_SKIP_MODE=1. Attribution shows
-         * 39% of inter leaves at 1080p are compound blocks in near-static
-         * frames, each paying two full MV syntaxes. */
-        if (context->video_cdf && rd.frame_header.inter_frame) {
-            const char* skip_mode = getenv("SVT_AV2_SKIP_MODE");
-            rd.frame_header.skip_mode_enabled =
-                (skip_mode != NULL && !strcmp(skip_mode, "1")) ? 1u : 0u;
+        if (context->video_cdf && rd.frame_header.multi_frame && context->video_cdef &&
+            rd.frame_header.chroma_format == SVT_AV2_CHROMA_420 &&
+            !(width & 7u) && !(height & 7u) && width <= 4096u && height <= 2160u) {
+            rd.frame_header.enable_cdef = 1u;
+            if (rd.frame_header.inter_frame && context->video_cdef > 0)
+                rd.frame_header.cdef_primary = (uint32_t)context->video_cdef;
         }
         rd.frame_header.enable_intra_edge_filter = context->still_edge_filter;
+        rd.frame_header.video_ccso = context->video_cdf && rd.frame_header.multi_frame &&
+            rd.frame_header.chroma_format == SVT_AV2_CHROMA_420 && !(width & 7u) && !(height & 7u) &&
+            width <= 4096u && height <= 2160u && video_ccso_enabled(getenv("SVT_AV2_VIDEO_CCSO"));
         rd.intra_ist_search = (context->intra_ist_scope &
             (rd.frame_header.inter_frame ? 4u : 2u)) != 0u;
         SvtAv2VideoCdfState* cdf = context->video_cdf;
         if (cdf != NULL) {
+            if (cdf->tmvp) {
+                status = prepare_video_tmvp(cdf->tmvp, &rd.frame_header, refs, lookahead_display(context));
+                if (status != SVT_AV2_ERROR_NONE) return status;
+            }
             const char* deblock=getenv("SVT_AV2_VIDEO_DEBLOCK");
-            if (deblock && !strcmp(deblock,"all") && rd.frame_header.chroma_format==SVT_AV2_CHROMA_420 &&
-                !(width&7u) && !(height&7u) && width<=4096u && height<=2160u)
-                rd.frame_header.deblock_y=3u;
+            if (deblock && rd.frame_header.chroma_format==SVT_AV2_CHROMA_420 &&
+                !(width&7u) && !(height&7u) && width<=4096u && height<=2160u) {
+                if (!strcmp(deblock,"all") || (rd.frame_header.inter_frame && !strcmp(deblock,"p"))) {
+                    rd.frame_header.deblock_y=3u;
+                    const char* strength=getenv("SVT_AV2_VIDEO_DEBLOCK_DELTA");
+                    if (rd.frame_header.inter_frame && strength) {
+                        char* end;
+                        const long delta=strtol(strength,&end,10);
+                        if (*end=='\0' && delta>=-2 && delta<=1)
+                            rd.frame_header.deblock_delta=rd.frame_header.deblock_delta_h=(int32_t)delta;
+                    }
+                }
+            }
             if (cdf->use_motion_field && refs->predictor && rd.frame_header.mv_half == 2u) {
                 rd.temporal_motion = &cdf->motion_field;
                 memcpy(rd.motion_distance, refs->ref_distance, sizeof(rd.motion_distance));
@@ -2987,12 +4086,56 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
                 rd.frame_header.primary_models = &cdf->slots[slot];
             }
         }
+        if (rd.inter_skip_search && (context->dual_ref_policy == 3u || rd.secondary_reference ||
+            rd.inter_fine || rd.inter_near || rd.inter_tail || rd.frame_header.enable_cfl_intra)) {
+            /* Rate zero residual on the selected reference and partition after
+             * their refinements. Keep the early path for legacy callers. */
+            rd.inter_skip_search = 0u;
+            rd.inter_skip_late = 1u;
+        }
         const char* key_search=getenv("SVT_AV2_VIDEO_KEY_SEARCH");
         const int deep_key = key_search && !strcmp(key_search,"deep");
         const int full_key = deep_key || (key_search && !strcmp(key_search,"full"));
-        if (cdf && !qm_is_p && key_search && (full_key || !strcmp(key_search,"directional")) &&
+        const int video_key_search = cdf && key_search && (full_key || !strcmp(key_search,"directional")) &&
             rd.frame_header.bit_depth==10u &&
-            rd.frame_header.chroma_format==SVT_AV2_CHROMA_420) {
+            rd.frame_header.chroma_format==SVT_AV2_CHROMA_420;
+        if (video_key_search && rd.frame_header.inter_frame && rd.frame_header.reduced_tx_set == 2u) {
+            /* The expanded KEY mode set signals enable_chroma_dctonly. */
+            const char* tx = getenv("SVT_AV2_VIDEO_TX");
+            if (tx) {
+                if (!strcmp(tx, "idtx")) rd.inter_idtx = 1u;
+                else if (!strcmp(tx, "idtx8")) rd.inter_idtx = 8u;
+                else if (!strcmp(tx, "idtx16")) rd.inter_idtx = 16u;
+                else if (!strcmp(tx, "idtx32")) rd.inter_idtx = 32u;
+                else if (!strcmp(tx, "rect-adst")) rd.inter_rect_tx = 1u;
+                else if (M6_FLIP_TX && !strcmp(tx, "rect-flip")) rd.inter_rect_tx = 2u;
+                else if (M6_FLIP_TX && !strcmp(tx, "rect-all")) rd.inter_rect_tx = 3u;
+                else if (!strcmp(tx, "rect-h-dct")) rd.inter_rect_tx = 4u;
+                else if (!strcmp(tx, "rect-v-dct")) rd.inter_rect_tx = 8u;
+                else if (!strcmp(tx, "rect-1d")) rd.inter_rect_tx = 12u;
+                else if (!strcmp(tx, "rect-full")) rd.inter_rect_tx = M6_FLIP_TX ? 15u : 13u;
+            }
+            const char* square_tx = getenv("SVT_AV2_VIDEO_SQUARE_TX");
+            if (square_tx) {
+                static const char* const names[] = {
+                    "adst-dct", "dct-adst", "adst-adst", "flip-dct", "dct-flip",
+                    "flip-flip", "adst-flip", "flip-adst", "idtx",
+                    "v-dct", "h-dct", "v-adst", "h-adst", "v-flip", "h-flip",
+                };
+                const uint32_t two_d = M6_FLIP_TX ? 1022u : 526u;
+                const uint32_t last = M6_FLIP_TX ? SVT_AV2_TX_H_FLIPADST : SVT_AV2_TX_H_ADST;
+                const uint32_t one_d = ((1u << (last + 1u)) - 1u) & ~((1u << SVT_AV2_TX_V_DCT) - 1u);
+                const uint32_t supported = two_d | one_d;
+                for (uint32_t i = 0u; i < sizeof(names) / sizeof(names[0]); ++i) {
+                    if (!strcmp(square_tx, names[i])) rd.inter_square_tx = (2u << i) & supported;
+                }
+                if (!strcmp(square_tx, "rd")) rd.inter_square_tx = two_d;
+                if (!strcmp(square_tx, "one-d")) rd.inter_square_tx = one_d;
+                if (!strcmp(square_tx, "rd-all")) rd.inter_square_tx = supported;
+                if (rd.inter_square_tx || !strcmp(square_tx, "signal")) rd.frame_header.reduced_tx_set = 0u;
+            }
+        }
+        if (video_key_search && !qm_is_p) {
             /* The first reference pays the complete intra mode and partition
              * rate and seeds the P-frame CDF bank through the same writer. */
             rd.rd_mode=3u;
@@ -3024,6 +4167,26 @@ static SvtAv2Error encode_reconstruction(SvtAv2EncoderContext* context,
         memset(&stats, 0, sizeof(stats));
         status = svt_av2_rd_frame_encode(&context->frame_source, &context->recon,
             refs->predictor, &rd, &context->scratch, &output, &stats);
+        const int tail_warp = !refs->paired_role && rd.frame_header.global_motion[0].zoom;
+        if (status == SVT_AV2_ERROR_INVALID_STATE && terminal_root_tx) {
+            rd.frame_header.tx_part_select = 0u;
+            rd.inter_tx_partitions = 0u;
+            if (getenv("SVT_AV2_ANCHOR_TRACE"))
+                fprintf(stderr, "terminal_root_tx_retry hint=%u\n", rd.frame_header.order_hint);
+            status = svt_av2_rd_frame_encode(&context->frame_source, &context->recon,
+                refs->predictor, &rd, &context->scratch, &output, &stats);
+        }
+        if (status == SVT_AV2_ERROR_INVALID_STATE && (tail_warp || group_camera_skip)) {
+            /* The frame header and reference state are still uncommitted. */
+            if (tail_warp) {
+                rd.frame_header.global_motion[0] = (SvtAv2GlobalMotion){0};
+                rd.camera_pyramid = 0;
+            } else rd.frame_header.camera_skip = 0u;
+            if (getenv("SVT_AV2_ANCHOR_TRACE"))
+                fprintf(stderr, "camera_inter_retry hint=%u\n", rd.frame_header.order_hint);
+            status = svt_av2_rd_frame_encode(&context->frame_source, &context->recon,
+                refs->predictor, &rd, &context->scratch, &output, &stats);
+        }
         if (status != SVT_AV2_ERROR_NONE) return status;
         if (rd.partition_selection) {
             rd.frame_header.partition_decisions = output.decisions;

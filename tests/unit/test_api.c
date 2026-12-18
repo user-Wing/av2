@@ -961,11 +961,6 @@ static void test_video_private_configuration(void) {
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_INVALID_PARAMETER);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_MOTION_OPTIMIZATION, &quarter),
         SVT_AV2_ERROR_NONE);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_SKIP_SEARCH, &on),
-        SVT_AV2_ERROR_NONE);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_INVALID_PARAMETER);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_SKIP_SEARCH, &off),
-        SVT_AV2_ERROR_NONE);
     const uint32_t invalid_period = 3u, period = 4u, invalid_policy = 4u, block = 3u;
     const int32_t anchor = 88;
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_VIDEO_ANCHOR_QP, &invalid),
@@ -987,12 +982,6 @@ static void test_video_private_configuration(void) {
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_INVALID_PARAMETER);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_REF_PERIOD, &on), SVT_AV2_ERROR_NONE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_DUAL_REF_POLICY, &block), SVT_AV2_ERROR_NONE);
-    /* Block itself rejects explicit skip, independent of the fine restriction. */
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_FINE, &off), SVT_AV2_ERROR_NONE);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_SKIP_SEARCH, &on), SVT_AV2_ERROR_NONE);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_INVALID_PARAMETER);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_SKIP_SEARCH, &off), SVT_AV2_ERROR_NONE);
-    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_FINE, &on), SVT_AV2_ERROR_NONE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_PARTITION_SELECTION, &off), SVT_AV2_ERROR_NONE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_INVALID_PARAMETER);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_PARTITION_SELECTION, &on), SVT_AV2_ERROR_NONE);
@@ -1013,6 +1002,7 @@ static void test_video_private_configuration(void) {
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_INVALID_PARAMETER);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_DUAL_REF_POLICY, &block), SVT_AV2_ERROR_NONE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_DUAL_REF_CADENCE, &on), SVT_AV2_ERROR_NONE);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_SKIP_SEARCH, &on), SVT_AV2_ERROR_NONE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_init(handle), SVT_AV2_ERROR_NONE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_NEAR, &off), SVT_AV2_ERROR_INVALID_STATE);
     SVT_TEST_CHECK_EQ_INT(svt_av2_enc_set_parameter(handle, SVT_AV2_PARAM_INTER_TAIL, &off), SVT_AV2_ERROR_INVALID_STATE);

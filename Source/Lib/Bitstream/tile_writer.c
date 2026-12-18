@@ -45,7 +45,9 @@
 #include <string.h>
 
 /* Forced BO4 profile can need 65 header bits before byte_alignment: 9 bytes. */
-#define SVT_AV2_TILE_HEADER_MAX_BYTES 16u
+/* Frame-level CDEF, restoration and CCSO fit together with the video
+ * reference map and the maximum order hint. */
+#define SVT_AV2_TILE_HEADER_MAX_BYTES 32u
 
 /* Forward boundaries from AVM entropy_inits_modes.h, shared-plane rows. */
 static const uint16_t split_cdf[64] = {
@@ -74,7 +76,10 @@ static const uint16_t rect_cdf[64] = {
 typedef struct TileInterTrace {
     uint64_t extended_intra, delta_angle, edge_intra;
     uint64_t intra_leaves, inter_leaves, skip_txfm_leaves, newmv_leaves;
+    uint64_t skip_mode_leaves, skip_mode_residual_leaves, skip_mode_moving_leaves;
     uint64_t zero_mv_leaves, fractional_mv_leaves, compound_leaves, moving_compound;
+    uint64_t amvd_leaves, smooth_inter_leaves, bank_mvp_count, derived_mvd_signs;
+    uint64_t tmvp_mvp_count, tmvp_single_near_nonzero;
     uint64_t coeff_slots[3], nonzero[3], inter_nonzero[3];
     uint64_t partition_q12, motion_q12, intra_mode_q12, coeff_q12[3];
 } TileInterTrace;
@@ -101,7 +106,9 @@ static void tile_trace_print(const TileInterTrace* t, const SvtAv2FrameHeaderCon
         ",\"mv_half\":%" PRIu32 ",\"entropy_adaptation\":%" PRIu32
         ",\"leaf_counts\":{\"intra\":%" PRIu64 ",\"inter\":%" PRIu64
         ",\"extended_intra\":%" PRIu64 ",\"delta_angle\":%" PRIu64 ",\"edge_intra\":%" PRIu64
-        ",\"compound\":%" PRIu64 ",\"moving_compound\":%" PRIu64 ",\"skip_txfm\":%" PRIu64 ",\"newmv\":%" PRIu64 ",\"zero_mv\":%" PRIu64 ",\"fractional_mv\":%" PRIu64 "}"
+        ",\"compound\":%" PRIu64 ",\"moving_compound\":%" PRIu64 ",\"skip_txfm\":%" PRIu64 ",\"newmv\":%" PRIu64 ",\"zero_mv\":%" PRIu64 ",\"fractional_mv\":%" PRIu64 ",\"amvd\":%" PRIu64 ",\"smooth_filter\":%" PRIu64 ",\"refmvbank_mvp\":%" PRIu64 ",\"derived_mvd_sign\":%" PRIu64
+        ",\"tmvp_mvp\":%" PRIu64 ",\"tmvp_single_near_nonzero\":%" PRIu64
+        ",\"skip_mode\":%" PRIu64 ",\"skip_mode_residual\":%" PRIu64 ",\"skip_mode_moving\":%" PRIu64 "}"
         ",\"coeff_slots_yuv\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]"
         ",\"nonzero_yuv\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]"
         ",\"inter_nonzero_yuv\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]"
@@ -112,6 +119,9 @@ static void tile_trace_print(const TileInterTrace* t, const SvtAv2FrameHeaderCon
         cfg->base_q_idx, cfg->mv_half, cfg->entropy_adaptation, t->intra_leaves, t->inter_leaves,
         t->extended_intra, t->delta_angle, t->edge_intra,
         t->compound_leaves, t->moving_compound, t->skip_txfm_leaves, t->newmv_leaves, t->zero_mv_leaves, t->fractional_mv_leaves,
+        t->amvd_leaves, t->smooth_inter_leaves, t->bank_mvp_count, t->derived_mvd_signs,
+        t->tmvp_mvp_count, t->tmvp_single_near_nonzero,
+        t->skip_mode_leaves, t->skip_mode_residual_leaves, t->skip_mode_moving_leaves,
         t->coeff_slots[0], t->coeff_slots[1], t->coeff_slots[2], t->nonzero[0], t->nonzero[1], t->nonzero[2],
         t->inter_nonzero[0], t->inter_nonzero[1], t->inter_nonzero[2], t->partition_q12, t->motion_q12,
         t->intra_mode_q12, t->coeff_q12[0], t->coeff_q12[1], t->coeff_q12[2], range_q12,
@@ -131,17 +141,24 @@ typedef struct TileTree {
     size_t partition_decision_count;
     uint32_t m5_intra_modes;
     uint32_t reduced_tx_set;
+    uint32_t disable_inter_screen;
+    uint32_t tx_part_select;
     uint32_t enable_mrls;
     uint32_t enable_cfl_intra;
     uint32_t enable_intra_ist;
+    uint32_t enable_inter_ist;
+    uint32_t enable_cctx;
+    uint32_t allow_parity_hiding;
+    uint32_t use_tcq;
     uint32_t enable_mhccp;
     const SvtAv2Ccso64Plan* ccso64;
+    uint32_t video_ccso;
     const uint16_t* sb_qindex;
     uint32_t current_qindex;
     const uint8_t* gdf_flags;
     uint16_t gdf_cdf[6];
     uint16_t delta_q_cdf[12];
-    uint32_t enable_pc_wiener;
+    uint32_t video_restoration, enable_pc_wiener;
     uint32_t pc_wiener_unit;
     const uint64_t* pc_wiener_none_mask;
     uint16_t pc_wiener_cdf[6];
@@ -366,13 +383,16 @@ static uint32_t log2_dim(uint32_t d) {
     return n;
 }
 
+static int tile_pc_wiener_write(TileTree* tree, const SvtAv2BlockView* b);
+
 static int tile_partition_write(TileTree* tree, const SvtAv2BlockView* b,
     SvtAv2PartitionType part, int implied) {
     const uint32_t lw = log2_dim(b->w), lh = log2_dim(b->h);
     const uint32_t above = (tree->above_partition[b->x / 4u] >> (lw - 3u)) & 1u;
     const uint32_t left = (tree->left_partition[b->y / 4u] >> (lh - 3u)) & 1u;
     const uint32_t raw = 2u * left + above;
-    int st = 0;
+    int st = tile_pc_wiener_write(tree, b);
+    if (st != 0) return st;
     if (!implied) {
         const int aspect4 = b->w == 4u * b->h || b->h == 4u * b->w;
         const uint32_t size_map = aspect4 ?
@@ -399,6 +419,25 @@ static int tile_partition_write(TileTree* tree, const SvtAv2BlockView* b,
     return 0;
 }
 
+static int tile_tx_partition_write(TileTree* tree, const SvtAv2BlockView* b,
+        uint32_t is_inter, uint32_t skip_txfm) {
+    if (!tree->tx_part_select || skip_txfm) return 0;
+    const uint32_t part = tree->blocks[tree->next].tx_partition;
+    const uint32_t small = b->w < b->h ? b->w : b->h;
+    const uint32_t large = b->w > b->h ? b->w : b->h;
+    if (large <= 4u) return part ? SVT_AV2_ENTROPY_ERROR_RANGE : 0;
+    if (part && (!is_inter || b->w != 32u || b->h != 32u || part > SVT_AV2_TX_PART_VERT))
+        return SVT_AV2_ENTROPY_ERROR_RANGE;
+    /* AVM size_to_tx_part_group_lookup for the supported SB64 block sizes. */
+    const uint32_t group = large >= 4u * small ? 8u : (b->w == b->h) +
+        (large <= 8u ? 0u : large <= 16u ? 2u : large <= 32u ? 4u : 6u);
+    int st = svt_av2_entropy_encode_model(tree->enc, SVT_AV2_MODEL_TX_PART_DO + 9u * is_inter + group,
+        NULL, 2u, part != SVT_AV2_TX_PART_NONE);
+    if (st == 0 && part)
+        st = svt_av2_entropy_encode_model(tree->enc, SVT_AV2_MODEL_TX_PART_32, NULL, 7u, part - 1u);
+    return st;
+}
+
 static int tile_coeff_plane_write(TileTree* tree,const SvtAv2BlockView* b,
     uint32_t p,uint32_t is_inter,uint32_t skip_txfm,uint32_t m5_mode,uint8_t* u_nonzero) {
     int st=0;
@@ -410,12 +449,18 @@ static int tile_coeff_plane_write(TileTree* tree,const SvtAv2BlockView* b,
     if (input->plane != p || input->x != x || input->y != y ||
         input->width != width || input->height != height || input->qcoeff == NULL)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
+    const uint32_t part = tree->tx_part_select && p == 0u && !skip_txfm ? input->tx_partition : 0u;
+    const uint32_t tx_width = width >> (part && part != SVT_AV2_TX_PART_HORZ);
+    const uint32_t tx_height = height >> (part && part != SVT_AV2_TX_PART_VERT);
     SvtAv2TxSize tx_size;
-    if (svt_av2_coeff_tx_size_from_dims(width,height,&tx_size) != 0)
+    if (svt_av2_coeff_tx_size_from_dims(tx_width, tx_height, &tx_size) != 0)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
     SvtAv2CoeffPlaneInfo pi = {p, tx_size, x / 4u, y / 4u,
         tree->geometry.visible_width / (4u << (p == 0u ? 0u : tree->chroma_shift)),
         tree->geometry.visible_height / (4u << (p == 0u ? 0u : tree->chroma_shift)), width, height};
+    const uint32_t enable_ist = is_inter ? tree->enable_inter_ist : tree->enable_intra_ist;
+    const uint32_t cctx_enabled = p == 1u && tree->enable_cctx &&
+        (tree->chroma_shift || width < 32u || height < 32u);
 #if M6_FLIP_TX
     if (p==0u) m5_mode=svt_av2_intra_tx_mode(input->intra_mode,width,height,input->mrl);
 #else
@@ -427,10 +472,21 @@ static int tile_coeff_plane_write(TileTree* tree,const SvtAv2BlockView* b,
         memset(tree->neighbours[p].above_dc + x/4u, 0, width/4u);
         memset(tree->neighbours[p].left_level + y/4u, 0, height/4u);
         memset(tree->neighbours[p].left_dc + y/4u, 0, height/4u);
-    } else st = svt_av2_coeff_write_block_transform_ist(tree->enc, &pi, *u_nonzero,
-        input->qcoeff, tree->neighbours + p, tree->q_ctx, is_inter, tree->reduced_tx_set,
-        tree->reduced_tx_set <= 1u ? input->tx_type : 0u, m5_mode, tree->enable_intra_ist,
-        tree->enable_intra_ist ? input->ist : 0u);
+    } else {
+        const int32_t* coeff = input->qcoeff;
+        for (uint32_t row = 0u; row < height && st == 0; row += tx_height) {
+            pi.y4 = (y + row) / 4u;
+            for (uint32_t col = 0u; col < width && st == 0; col += tx_width) {
+                pi.x4 = (x + col) / 4u;
+                st = svt_av2_coeff_write_block_tools(tree->enc, &pi, *u_nonzero,
+                    coeff, tree->neighbours + p, tree->q_ctx, is_inter, tree->reduced_tx_set,
+                    is_inter || tree->reduced_tx_set <= 1u ? input->tx_type : 0u, m5_mode, enable_ist,
+                    enable_ist ? input->ist : 0u, tree->allow_parity_hiding, tree->use_tcq,
+                    cctx_enabled, cctx_enabled && is_inter ? input->cctx_type : 0u);
+                if (part) coeff += tx_width * tx_height;
+            }
+        }
+    }
     if (st != SVT_AV2_COEFF_OK) {
         st = st == SVT_AV2_COEFF_ERR_NO_SPACE ? SVT_AV2_ENTROPY_ERROR_NO_SPACE
                                              : SVT_AV2_ENTROPY_ERROR_RANGE;
@@ -448,15 +504,18 @@ static void tile_ccso64_init(TileTree* tree, const SvtAv2Ccso64Plan* plan) {
     if (plan) svt_av2_ccso64_cdf_init(tree->ccso_cdf);
 }
 
-static int tile_ccso64_write(TileTree* tree, const SvtAv2BlockView* b) {
+static int tile_ccso64_write(void* opaque, const SvtAv2BlockView* b) {
+    TileTree* tree = (TileTree*)opaque;
     if (tree->ccso64 == NULL || (b->x & 63u) || (b->y & 63u)) return 0;
     const size_t unit = (size_t)(b->y / 64u) * tree->geometry.sb_cols + b->x / 64u;
     const SvtAv2Ccso64Plan* plan = tree->ccso64;
     const uint8_t* flags = plan->unit_flags ? plan->unit_flags[unit] : plan->block_flag;
     for (uint32_t p = 0u; p < 2u; ++p) if (plan->enabled[p]) {
         const uint32_t context=svt_av2_ccso64_context(plan,unit,tree->geometry.sb_cols,p);
-        const int st=svt_av2_ccso64_symbol(tree->enc,tree->ccso_cdf[p][context],flags[p],
-            tree->enc->models!=NULL);
+        static const uint16_t cdf[2][4] = {{23470,16384,6666,16384},{22914,16384,6993,16384}};
+        const int st=tree->video_ccso ?
+            svt_av2_entropy_encode_model(tree->enc,SVT_AV2_MODEL_VIDEO_CCSO+4u*p+context,&cdf[p][context],2u,flags[p]) :
+            svt_av2_ccso64_symbol(tree->enc,tree->ccso_cdf[p][context],flags[p],tree->enc->models!=NULL);
         if (st != 0) return st;
     }
     return 0;
@@ -477,7 +536,7 @@ static int tile_sb_tools_write(TileTree* tree,const SvtAv2BlockView* b) {
     if (!st && tree->gdf_flags && !(b->x%64u) && !(b->y%64u))
         st=svt_av2_ccso64_symbol(tree->enc,tree->gdf_cdf,
             tree->gdf_flags[(b->y/64u)*tree->geometry.sb_cols+b->x/64u],tree->enc->models!=NULL);
-    if (st == 0) st = tile_ccso64_write(tree, b);
+    if (st == 0 && !tree->video_ccso) st = tile_ccso64_write(tree, b);
     if (!st && !tree->modes && tree->sb_qindex && b->x%64u==0u && b->y%64u==0u) {
         const uint32_t q=tree->sb_qindex[(b->y/64u)*tree->geometry.sb_cols+b->x/64u];
         const int delta=(int)q-(int)tree->current_qindex;
@@ -530,7 +589,8 @@ static int tile_leaf_write(TileTree* tree, const SvtAv2BlockView* b) {
             delta = (int)q-(int)tree->current_qindex;
             tree->current_qindex = q;
         }
-        st = svt_av2_motion_write_block_delta(&tree->motion, tree->enc, b, mode, skip_txfm, signal_q ? &delta : NULL);
+        st = svt_av2_motion_write_block_delta(&tree->motion, tree->enc, b, mode, skip_txfm, signal_q ? &delta : NULL,
+            tree->video_ccso && tree->ccso64 ? tile_ccso64_write : NULL, tree);
         if (trace && st == 0) {
             const uint64_t after = tile_trace_tell_q12(tree->enc);
             trace->motion_q12 += after - tell;
@@ -543,7 +603,19 @@ static int tile_leaf_write(TileTree* tree, const SvtAv2BlockView* b) {
                 trace->moving_compound += mode->reference_rank == 2u &&
                     (mode->mv_x || mode->mv_y || mode->second_x || mode->second_y);
                 trace->skip_txfm_leaves += skip_txfm;
+                trace->skip_mode_leaves += written->skip_mode;
+                trace->skip_mode_residual_leaves += written->skip_mode && !skip_txfm;
+                trace->skip_mode_moving_leaves += written->skip_mode &&
+                    (mode->mv_x || mode->mv_y || mode->second_x || mode->second_y);
                 trace->newmv_leaves += written->is_new;
+                trace->amvd_leaves += written->use_amvd;
+                trace->bank_mvp_count += written->mvp_source_counts & 3u;
+                const uint32_t tmvp_count = written->mvp_source_counts >> 2u;
+                trace->tmvp_mvp_count += tmvp_count;
+                trace->tmvp_single_near_nonzero += tmvp_count && !written->is_new &&
+                    mode->reference_rank < 2u && (mode->mv_x || mode->mv_y);
+                trace->derived_mvd_signs += written->derived_mvd_sign;
+                trace->smooth_inter_leaves += written->interpolation_filter == 1u;
                 trace->zero_mv_leaves += mode->mv_x == 0 && mode->mv_y == 0;
                 const uint32_t frac_mask = (1u << tree->motion.mv_half) - 1u;
                 trace->fractional_mv_leaves +=
@@ -593,10 +665,11 @@ static int tile_leaf_write(TileTree* tree, const SvtAv2BlockView* b) {
     if (!is_inter && !tree->m5_intra_modes && st == 0) st = svt_av2_entropy_encode_model(tree->enc, SVT_AV2_MODEL_UV + (m5_mode != 0u),
         m5_mode ? svt_av2_cdf_uv_mode_cfl_not_allowed_1 : svt_av2_cdf_uv_mode_cfl_not_allowed_0,
         8u, m5_mode ? 1u : 0u);
-    if (!is_inter && tree->modes && m5_mode == 0u && st == 0) {
+    if (!is_inter && tree->modes && !tree->disable_inter_screen && m5_mode == 0u && st == 0) {
         const uint16_t palette_cdf = 30045u;
         st = svt_av2_entropy_encode_model(tree->enc, SVT_AV2_MODEL_PALETTE, &palette_cdf, 2u, 0u);
     }
+    if (st == 0) st = tile_tx_partition_write(tree, b, is_inter, skip_txfm);
     uint8_t u_nonzero = 0u;
     if (trace && st == 0) {
         const uint64_t after_mode = tile_trace_tell_q12(tree->enc);
@@ -628,10 +701,11 @@ static int tile_pc_wiener_write(TileTree* tree, const SvtAv2BlockView* b) {
         if (b->x / ru < (cols ? cols : 1u) && b->y / ru < (rows ? rows : 1u)) {
             const uint32_t unit = (b->y / ru) * (cols ? cols : 1u) + b->x / ru;
             if (unit / 64u >= SVT_AV2_PC_WIENER_MASK_WORDS) return SVT_AV2_ENTROPY_ERROR_RANGE;
-            const int status = svt_av2_ccso64_symbol(tree->enc, tree->pc_wiener_cdf,
-                1u ^ (uint32_t)((tree->pc_wiener_none_mask[unit / 64u] >> (unit & 63u)) & 1u),
-                tree->enc->models != NULL);
-            if (status != 0) return status;
+            const uint32_t active = 1u ^ (uint32_t)((tree->pc_wiener_none_mask[unit / 64u] >> (unit & 63u)) & 1u);
+            static const uint16_t cdf[] = {12799};
+            return tree->video_restoration ?
+                svt_av2_entropy_encode_model(tree->enc, SVT_AV2_MODEL_PC_WIENER, cdf, 2u, active) :
+                svt_av2_ccso64_symbol(tree->enc, tree->pc_wiener_cdf, active, tree->enc->models != NULL);
         }
     }
     return 0;
@@ -640,8 +714,6 @@ static int tile_pc_wiener_write(TileTree* tree, const SvtAv2BlockView* b) {
 static int tile_tree_write(TileTree* tree, const SvtAv2BlockView* b) {
     if (b->x >= tree->geometry.visible_width || b->y >= tree->geometry.visible_height) return 0;
     const uint64_t tell = tree->trace ? tile_trace_tell_q12(tree->enc) : 0u;
-    const int restoration_status = tile_pc_wiener_write(tree, b);
-    if (restoration_status != 0) return restoration_status;
     SvtAv2PartitionType part;
     int implied;
     if (svt_av2_partition_coded_type_plan_validated(&tree->geometry, b,
@@ -678,16 +750,36 @@ static int tile_mv_precision_valid(const SvtAv2FrameHeaderConfig* cfg) {
 }
 
 static int tile_motion_init(SvtAv2MotionSyntax* motion, const SvtAv2FrameHeaderConfig* cfg) {
+    if (cfg->allow_ref_frame_mvs && (!cfg->temporal_mvp || cfg->logical_ref_count != 2u ||
+        cfg->skip_mode || cfg->drl_reorder || cfg->enable_refmvbank || cfg->num_same_ref_compound ||
+        cfg->flex_mv_precision || cfg->video_amvd || cfg->compound_average == 1u || cfg->mv_half != 2u))
+        return SVT_AV2_ENTROPY_ERROR_RANGE;
     const int st = svt_av2_motion_syntax_init_precision(motion, cfg->frame_width,
          cfg->frame_height, cfg->mv_half);
     if (st == 0) {
         motion->wide_motion = cfg->wide_motion;
+        motion->switchable_filter = cfg->switchable_filter;
+        motion->regular_filter = cfg->regular_filter;
+        motion->skip_mode = cfg->skip_mode;
+        motion->camera_skip = cfg->camera_skip;
+        motion->max_drl_bits_minus_one = cfg->max_drl_bits_minus_one;
+        motion->drl_reorder = cfg->drl_reorder;
+        motion->enable_refmvbank = cfg->enable_refmvbank;
+        motion->num_same_ref_compound = cfg->num_same_ref_compound;
+        motion->derive_mvd_sign = cfg->enable_mvd_sign_derive && cfg->disable_inter_screen;
+        motion->enable_bawp = cfg->video_bawp != 0u;
+        motion->flex_mv_precision = cfg->flex_mv_precision != 0u;
+        motion->enable_cwp = cfg->video_cwp != 0u;
+        motion->enable_masked_compound = cfg->video_masked_compound != 0u;
+        motion->enable_interintra = cfg->video_interintra != 0u;
+        motion->video_amvd = cfg->video_amvd;
         motion->two_refs = cfg->logical_ref_count == 2u;
         motion->compound_average = cfg->compound_average;
         motion->opposite_directions = cfg->paired_role >= SVT_AV2_ONLY_MIDPOINT;
         motion->ref_distance[0] = cfg->ref_distance[0];
         motion->ref_distance[1] = cfg->ref_distance[1];
-        motion->skip_mode_enabled = cfg->skip_mode_enabled;
+        motion->temporal_mvp = cfg->allow_ref_frame_mvs ? cfg->temporal_mvp : NULL;
+        memcpy(motion->global_motion, cfg->global_motion, sizeof(motion->global_motion));
     }
     return st;
 }
@@ -701,7 +793,8 @@ static int tile_write_coeffs(SvtAv2EntropyEncoder* enc, const SvtAv2FrameHeaderC
         return SVT_AV2_ENTROPY_ERROR_RANGE;
     if (svt_av2_ccso64_validate(cfg->ccso64, cfg->frame_width, cfg->frame_height,
         cfg->bit_depth, cfg->chroma_format) != 0 ||
-        (cfg->ccso64 && (cfg->multi_frame || cfg->inter_frame || cfg->sb_shift != 4u)))
+        (cfg->ccso64 && (cfg->sb_shift != 4u ||
+            (cfg->multi_frame && (!cfg->video_ccso || !cfg->inter_frame || cfg->gdf_flags)))))
         return SVT_AV2_ENTROPY_ERROR_RANGE;
     if ((cfg->base_q_idx < (cfg->bit_depth == 10u ? 49u : 1u) || cfg->base_q_idx > (cfg->bit_depth == 10u ? 303u : 255u)) || cfg->frame_width > 4096u || cfg->frame_height > 2160u)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
@@ -713,13 +806,21 @@ static int tile_write_coeffs(SvtAv2EntropyEncoder* enc, const SvtAv2FrameHeaderC
     tree.partition_decision_count = cfg->partition_decision_count;
     tree.m5_intra_modes = cfg->inter_intra_search ? 3u : cfg->m5_intra_modes;
     tree.reduced_tx_set = cfg->reduced_tx_set;
+    tree.disable_inter_screen = cfg->disable_inter_screen;
+    tree.tx_part_select = cfg->tx_part_select;
     tree.enable_mrls = cfg->enable_mrls;
     tree.enable_cfl_intra = svt_av2_frame_header_use_cfl(cfg);
     tree.enable_intra_ist = cfg->enable_intra_ist;
+    tree.enable_inter_ist = cfg->video_inter_ist != 0u;
+    tree.enable_cctx = cfg->video_cctx != 0u;
+    tree.allow_parity_hiding = cfg->allow_parity_hiding;
+    tree.use_tcq = cfg->use_tcq;
     tree.enable_mhccp = cfg->enable_mhccp;
     tile_ccso64_init(&tree, cfg->ccso64);
+    tree.video_ccso = cfg->video_ccso;
     tile_sb_tools_init(&tree,cfg);
     tree.enable_pc_wiener = cfg->enable_pc_wiener;
+    tree.video_restoration = cfg->video_restoration;
     tree.pc_wiener_unit = cfg->pc_wiener_unit;
     tree.pc_wiener_none_mask = cfg->pc_wiener_none_mask;
     { const uint16_t initial[6] = {19969, 0, 0, 1, 3, 4};
@@ -774,12 +875,12 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
     if (session == NULL) return SVT_AV2_ENTROPY_ERROR_NULL;
     *session = NULL;
     if (cfg == NULL) return SVT_AV2_ENTROPY_ERROR_NULL;
-    if (!tile_mv_precision_valid(cfg) || !svt_av2_frame_header_video_cfl_valid(cfg)) {
+    if (!tile_mv_precision_valid(cfg) || !svt_av2_frame_header_video_cfl_valid(cfg))
         return SVT_AV2_ENTROPY_ERROR_RANGE;
-    }
     if (svt_av2_ccso64_validate(cfg->ccso64, cfg->frame_width, cfg->frame_height,
         cfg->bit_depth, cfg->chroma_format) != 0 ||
-        (cfg->ccso64 && (cfg->multi_frame || cfg->inter_frame || cfg->sb_shift != 4u)))
+        (cfg->ccso64 && (cfg->sb_shift != 4u ||
+            (cfg->multi_frame && (!cfg->video_ccso || !cfg->inter_frame || cfg->gdf_flags)))))
         return SVT_AV2_ENTROPY_ERROR_RANGE;
 
     if (cfg->entropy_adaptation > 1u) return SVT_AV2_ENTROPY_ERROR_RANGE;
@@ -789,9 +890,8 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
         cfg->frame_width > 4096u || cfg->frame_height > 2160u ||
         (cfg->bit_depth != 8u && cfg->bit_depth != 10u) ||
         (cfg->chroma_format != 1u && cfg->chroma_format != 3u) ||
-        (cfg->bit_depth == 8u && cfg->chroma_format == 3u) || cfg->inter_frame > 1u) {
+        (cfg->bit_depth == 8u && cfg->chroma_format == 3u) || cfg->inter_frame > 1u)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
-    }
     SvtAv2TileRateSession* s = (SvtAv2TileRateSession*)calloc(1u, sizeof(*s));
     if (s == NULL) return SVT_AV2_ENTROPY_ERROR_NO_SPACE;
     if (svt_av2_frame_geometry_init_ex(&s->tree.geometry, cfg->frame_width,
@@ -805,13 +905,21 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
     s->tree.partition_decision_count = s->sb_count;
     s->tree.m5_intra_modes = cfg->inter_intra_search ? 3u : cfg->m5_intra_modes;
     s->tree.reduced_tx_set = cfg->reduced_tx_set;
+    s->tree.disable_inter_screen = cfg->disable_inter_screen;
+    s->tree.tx_part_select = cfg->tx_part_select;
     s->tree.enable_mrls = cfg->enable_mrls;
     s->tree.enable_cfl_intra = svt_av2_frame_header_use_cfl(cfg);
     s->tree.enable_intra_ist = cfg->enable_intra_ist;
+    s->tree.enable_inter_ist = cfg->video_inter_ist != 0u;
+    s->tree.enable_cctx = cfg->video_cctx != 0u;
+    s->tree.allow_parity_hiding = cfg->allow_parity_hiding;
+    s->tree.use_tcq = cfg->use_tcq;
     s->tree.enable_mhccp = cfg->enable_mhccp;
     tile_ccso64_init(&s->tree, cfg->ccso64);
+    s->tree.video_ccso = cfg->video_ccso;
     tile_sb_tools_init(&s->tree,cfg);
     s->tree.enable_pc_wiener = cfg->enable_pc_wiener;
+    s->tree.video_restoration = cfg->video_restoration;
     s->tree.pc_wiener_unit = cfg->pc_wiener_unit;
     if (cfg->enable_pc_wiener) {
         memcpy(s->pc_wiener_mask, cfg->pc_wiener_none_mask, sizeof(s->pc_wiener_mask));
@@ -828,9 +936,7 @@ int svt_av2_tile_rate_create(const SvtAv2FrameHeaderConfig* cfg,
     }
     if (s->inter_frame) {
         const int st = tile_motion_init(&s->tree.motion, cfg);
-        if (st != 0) {
-            svt_av2_tile_rate_free(s); return st;
-        }
+        if (st != 0) { svt_av2_tile_rate_free(s); return st; }
     }
     *session = s;
     return 0;
@@ -841,6 +947,10 @@ void svt_av2_tile_rate_free(SvtAv2TileRateSession* session) {
     svt_av2_motion_syntax_free(&session->tree.motion);
     free(session->plan);
     free(session);
+}
+
+uint32_t svt_av2_tile_rate_current_qindex(const SvtAv2TileRateSession* session) {
+    return session->tree.current_qindex;
 }
 
 const SvtAv2EntropyModels* svt_av2_tile_rate_coeff_context(const SvtAv2TileRateSession* s,
@@ -857,12 +967,30 @@ int svt_av2_tile_rate_end_models(const SvtAv2TileRateSession* s, SvtAv2EntropyMo
     return 0;
 }
 
-int svt_av2_tile_rate_motion_predict(const SvtAv2TileRateSession* s,
-    const SvtAv2BlockView* block, uint32_t rank, const SvtAv2MotionPrefix* prefix,
+int svt_av2_tile_rate_motion_predict_index(const SvtAv2TileRateSession* s,
+    const SvtAv2BlockView* block, uint32_t rank, uint32_t index, const SvtAv2MotionPrefix* prefix,
     int32_t* mv_x, int32_t* mv_y) {
     if (s == NULL || s->cursor >= s->sb_count || !s->inter_frame)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
-    return svt_av2_motion_predict(&s->tree.motion, block, rank, prefix, mv_x, mv_y);
+    return svt_av2_motion_predict_index(&s->tree.motion, block, rank, index, prefix, mv_x, mv_y);
+}
+
+int svt_av2_tile_rate_motion_predict(const SvtAv2TileRateSession* s,
+    const SvtAv2BlockView* block, uint32_t rank, const SvtAv2MotionPrefix* prefix,
+    int32_t* mv_x, int32_t* mv_y) {
+    return svt_av2_tile_rate_motion_predict_index(s, block, rank, 0u, prefix, mv_x, mv_y);
+}
+
+int svt_av2_tile_rate_camera_skip(const SvtAv2TileRateSession* s, const SvtAv2BlockView* block,
+    SvtAv2TileBlockMode* mode) {
+    return s && s->cursor < s->sb_count && s->inter_frame &&
+        svt_av2_motion_camera_skip(&s->tree.motion, block, NULL, mode);
+}
+
+int svt_av2_tile_rate_skip_matches(const SvtAv2TileRateSession* s, const SvtAv2BlockView* block,
+    const SvtAv2MotionPrefix* prefix, const SvtAv2TileBlockMode* mode) {
+    return s && s->cursor < s->sb_count && s->inter_frame &&
+        svt_av2_motion_skip_matches(&s->tree.motion, block, prefix, mode);
 }
 
 int svt_av2_tile_rate_trial(SvtAv2TileRateSession* s, size_t sb_index,
@@ -994,6 +1122,7 @@ typedef struct TileInterRateCtxPair {
 typedef struct TileInterRateNode {
     SvtAv2EntropyModels models;
     SvtAv2MotionCell motion[TILE_INTER_RATE_MI_COUNT];
+    SvtAv2RefMvBank bank;
     TileInterRateCtxPair part, y_mode, mrl, cfl, level[3], dc[3];
     uint64_t rate_q12, symbols, literal_bits;
     size_t pos;
@@ -1073,6 +1202,7 @@ static void tile_inter_rate_save(SvtAv2TileInterRateCache* c, TileInterRateNode*
     const SvtAv2EntropyEncoder* enc, size_t pos, int include_motion) {
     tile_inter_rate_context_copy(c, node, 0);
     if (include_motion) tile_inter_rate_motion_copy(c, node->motion, 0);
+    if (c->tree.motion.enable_refmvbank) node->bank = c->tree.motion.bank;
     if (enc->models) node->models = c->models;
     node->rate_q12 = enc->rate_q12;
     node->symbols = enc->rate_symbols;
@@ -1182,6 +1312,7 @@ int svt_av2_tile_inter_rate_cache_trial(SvtAv2TileInterRateCache* c, uint32_t or
      * current SB rectangle, not any neighbour outside it. Every path below
      * funnels through restoration, before the caller can query the live MI. */
     if (depth) tile_inter_rate_motion_copy(c, node->motion, 1);
+    if (tree->motion.enable_refmvbank) tree->motion.bank = node->bank;
     tree->enc = &enc;
     tree->blocks = blocks;
     tree->count = 12u;
@@ -1352,12 +1483,13 @@ int svt_av2_tile_rate_prefix_finish(const SvtAv2TileRatePrefix* p, uint64_t* rat
     return 0;
 }
 
-int svt_av2_tile_rate_frame(const SvtAv2FrameHeaderConfig* cfg,
+int svt_av2_tile_rate_frame_models(const SvtAv2FrameHeaderConfig* cfg,
     const SvtAv2TileCoeffBlock* blocks, size_t block_count,
-    const SvtAv2TileBlockMode* modes, size_t mode_count, uint64_t* rate_q12) {
+    const SvtAv2TileBlockMode* modes, size_t mode_count, uint64_t* rate_q12, SvtAv2EntropyModels* end) {
     if (cfg == NULL || blocks == NULL || rate_q12 == NULL)
         return SVT_AV2_ENTROPY_ERROR_NULL;
-    if (cfg->entropy_adaptation > 1u) return SVT_AV2_ENTROPY_ERROR_RANGE;
+    if (cfg->entropy_adaptation > 1u || (end && !cfg->entropy_adaptation))
+        return SVT_AV2_ENTROPY_ERROR_RANGE;
     if (cfg->inter_frame ? modes == NULL || mode_count * 3u != block_count :
                            modes != NULL || mode_count != 0u)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
@@ -1371,7 +1503,14 @@ int svt_av2_tile_rate_frame(const SvtAv2FrameHeaderConfig* cfg,
     }
     const int st = tile_write_coeffs(&enc, cfg, blocks, block_count, modes, mode_count, NULL);
     *rate_q12 = st == 0 ? enc.rate_q12 : 0u;
+    if (st == 0 && end) *end = models;
     return st;
+}
+
+int svt_av2_tile_rate_frame(const SvtAv2FrameHeaderConfig* cfg,
+    const SvtAv2TileCoeffBlock* blocks, size_t block_count,
+    const SvtAv2TileBlockMode* modes, size_t mode_count, uint64_t* rate_q12) {
+    return svt_av2_tile_rate_frame_models(cfg, blocks, block_count, modes, mode_count, rate_q12, NULL);
 }
 
 /* One payload byte per luma sample plus the header allowance: a safe bound for

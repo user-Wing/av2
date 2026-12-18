@@ -136,15 +136,15 @@ static void print_usage(const char* program) {
            "                        (pruned, DC or DC/V/H, fixed or 64/32 partition, coeff off)\n"
            "  --cdf-inherit <off|on> Seed P entropy from logical reference 0 (default: off)\n"
            "                        Requires low-delay-p, pruned RD and entropy adaptation on\n"
-           "  --inter-fine <off|rd>  Local 32-to-16 search (quarter, adaptive partitions, skip RD off)\n"
+           "  --inter-fine <off|rd>  Local 32-to-16 search (quarter, adaptive partitions)\n"
            "  --inter-near <off|rd>  Test the exact DRL0 motion predictor in RD (default: off)\n"
-           "                        Requires pruned low-delay-p, quarter, fixed/adaptive partitions, skip RD off\n"
+           "                        Requires pruned low-delay-p, quarter and fixed/adaptive partitions\n"
            "  --inter-tail <off|rd>  Experimental inter residual tail pruning (default: off)\n"
-           "                        Requires pruned low-delay-p, quarter, fixed/adaptive partitions, skip RD off\n"
+           "                        Requires pruned low-delay-p, quarter and fixed/adaptive partitions\n"
            "                        With dual references, requires --dual-ref-policy block\n"
            "  --dual-ref-period <0|2|4|8>  Optional second DPB slot (quarter, --ref-period 1)\n"
            "  --dual-ref-policy <auto|last|long|block>  Reference selection (default: auto)\n"
-           "                        block: experimental per-block LAST/LONG (skip RD off)\n"
+           "                        block: experimental per-block LAST/LONG\n"
            "  --dual-ref-cadence <fixed|adaptive>  Long-slot refresh timing (default: fixed)\n"
            "                        adaptive requires --dual-ref-policy block and --dual-ref-period 4\n"
            "  --qp <1..255>         CQP (10-bit actual qindex=QP+48) (default: 100)\n"
@@ -572,27 +572,27 @@ static int app_parse_args(int argc, char** argv, AppOptions* options) {
         return -1;
     }
     if (options->dual_ref_cadence && (options->dual_ref_policy != 3u ||
-        options->dual_ref_period != 4u || options->inter_skip_search)) {
+        options->dual_ref_period != 4u)) {
         fprintf(stderr, "error: adaptive cadence requires --dual-ref-policy block, "
-                        "--dual-ref-period 4 and --inter-skip off\n");
+                        "and --dual-ref-period 4\n");
         return -1;
     }
     if (options->inter_near && (options->still_picture ||
         options->prediction_structure != SVT_AV2_PRED_LOW_DELAY_P || options->rd_mode != 2u ||
         options->motion_optimization != 5u || options->partition_selection > 1u ||
-        options->inter_skip_search || options->intra_mode_selection > 1u)) {
+        options->intra_mode_selection > 1u)) {
         fprintf(stderr, "error: --inter-near rd requires non-still low-delay-p, --rd-mode pruned, "
-                        "--motion-opt quarter, fixed/adaptive partitions, simple intra, and --inter-skip off\n");
+                        "--motion-opt quarter, fixed/adaptive partitions and simple intra\n");
         return -1;
     }
     if (options->inter_tail && (options->still_picture ||
         options->prediction_structure != SVT_AV2_PRED_LOW_DELAY_P || options->rd_mode != 2u ||
-        options->motion_optimization != 5u || options->partition_selection > 1u || options->inter_skip_search ||
+        options->motion_optimization != 5u || options->partition_selection > 1u ||
         options->intra_mode_selection > 1u || options->coeff_optimization || options->transform_selection ||
         (options->dual_ref_period ? options->dual_ref_policy != 3u : options->dual_ref_policy != 0u))) {
         fprintf(stderr, "error: --inter-tail rd requires non-still low-delay-p, --rd-mode pruned, "
                         "--motion-opt quarter, fixed/adaptive partitions, simple intra, default coefficients and transforms, "
-                        "--inter-skip off, and block policy if dual references are enabled\n");
+                        "and block policy if dual references are enabled\n");
         return -1;
     }
     if (options->still_picture && (options->frames == 0 || options->frames > 1 ||
@@ -770,6 +770,31 @@ static unsigned app_drawing_sad(const uint8_t* a, const uint8_t* b,
     return sad;
 }
 
+/* A slow camera move accumulates displacement without a large exposure jump. */
+static int app_smooth_group(const uint8_t* frames, unsigned count, size_t bytes,
+    unsigned width, unsigned height, unsigned depth) {
+    if (count < 8u ||
+        app_drawing_sad(frames, frames + (count - 1u) * bytes, width, height, depth) < 3u * 576u)
+        return 0;
+    for (unsigned i = 1u; i < count; ++i)
+        if (app_drawing_sad(frames + (i - 1u) * bytes, frames + i * bytes, width, height, depth) > 2u * 576u)
+            return 0;
+    return 1;
+}
+
+/* An exposure that settles and holds can predict the nearer changes
+ * from both sides instead of encoding a separate one-sided midpoint. */
+static int app_held_endpoint(const uint8_t* frames, unsigned count, unsigned available,
+    size_t bytes, unsigned width, unsigned height, unsigned depth) {
+    if (available < count + 4u) return 0;
+    const uint8_t* end = frames + (count - 1u) * bytes;
+    if (app_drawing_sad(end, frames + ((count - 1u) / 2u) * bytes, width, height, depth) <= 2u * 576u)
+        return 0;
+    for (unsigned i = 1u; i <= 4u; ++i)
+        if (app_drawing_sad(end, end + i * bytes, width, height, depth) > 576u) return 0;
+    return 1;
+}
+
 /* The adaptive pyramid accepts planar 4:2:0. Region means suppress
  * local moving outlines while preserving a sustained change of palette. */
 static int app_scene_change(const uint8_t* a, const uint8_t* b,
@@ -873,7 +898,7 @@ static double app_direct_displays(const uint8_t* frames, size_t bytes, unsigned 
  * actual coding tree. A moving region credits its matched parent region. */
 static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t bytes,
         unsigned count, unsigned buffered, const unsigned order[], int key, int w, int h, unsigned depth,
-        int qp, int out[], uint16_t* weights, int root_policy, int reuse_qp) {
+        int qp, int out[], uint16_t* weights, int root_policy, int reuse_qp, int hold_root, int key_only) {
     const unsigned cols = ((unsigned)w+31u)/32u, rows = ((unsigned)h+31u)/32u;
     const size_t cells = (size_t)cols*rows;
     float* credit = calloc(cells*(buffered+1u),sizeof(*credit));
@@ -952,7 +977,7 @@ static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t 
         }
         /* The AV2 quantizer step doubles every 24 indices. Scale it by
          * the inverse square root of the estimated reconstruction value. */
-        if (k>=count) continue;
+        if (k>=count || (key_only && k)) continue;
         const int is_key = key && !k;
         const int root = root_policy && (is_key || (parent[0]==parent[1] && pos-parent[0]>=4u));
         double importance = incoming/own;
@@ -969,6 +994,16 @@ static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t 
         int q=qp+10-(int)lround(12.0*log2(importance));
         if (root && q>qp) q=qp;
         else if (!root && is_key && q>qp-18) q=qp-18;
+        if (hold_root && !is_key && pos == count && parent[0] == parent[1] &&
+            pos - parent[0] >= 4u && buffered - count >= 4u) {
+            /* Budget detail on the retained anchor when the next group
+             * mainly displays the same drawing. */
+            const double direct = app_direct_displays(frames, bytes, pos - 1u, count, buffered, w, h, depth);
+            if (direct >= 5.0) {
+                const int boost = (int)lround(2.5 * (direct - 1.0));
+                q -= boost < 16 ? boost : 16;
+            }
+        }
         if (reuse_qp && !is_key) {
             /* An already coded parent carries this drawing. Keep the usual
              * quality for new drawings and let the reused one mostly skip. */
@@ -1002,7 +1037,8 @@ static int app_tpl_group(const uint8_t* frames, const uint8_t* previous, size_t 
  * motion-compensated prediction error per region, then price every tree in
  * coding order. Only the chosen spans reach the encoder. */
 static int app_choose_spans(const uint8_t* group, const uint8_t* previous, size_t bytes,
-        unsigned count, unsigned w, unsigned h, unsigned depth, unsigned span_at[32]) {
+        unsigned count, unsigned w, unsigned h, unsigned depth, unsigned max_span,
+        int power_of_two, unsigned alignment, unsigned* span_at) {
     enum { W=64,H=36,COLS=8,ROWS=6,REGIONS=COLS*ROWS };
     const unsigned even=count&~1u, frames=even+1u;
     if (!even) return 0;
@@ -1033,7 +1069,9 @@ static int app_choose_spans(const uint8_t* group, const uint8_t* previous, size_
     double suffix[33]={0};
     for (int start=(int)even-2;start>=0;start-=2) {
         double best=1e100;
-        for (unsigned span=2;span<=even-(unsigned)start;span+=2) {
+        for (unsigned span=2;span<=even-(unsigned)start && span<=max_span;span+=2) {
+            if (power_of_two && ((span & (span-1u)) || ((unsigned)start + alignment) % span))
+                continue;
             double score=suffix[start+span]+REGIONS;
             for (unsigned k=0;k<span;++k) {
                 const SvtAv2PyramidNode node=svt_av2_pyramid_node(span,k,0);
@@ -1167,7 +1205,8 @@ int main(int argc, char** argv) {
     if (options.scd == 1) {
         const char* motion = getenv("SVT_AV2_MOTION_Q");
         const char* tpl = getenv("SVT_AV2_TEMPORAL_ALLOC");
-        if (!motion || (strcmp(motion,"pyramid16") && strcmp(motion,"pyramid-window")) ||
+        if (!motion || (strcmp(motion,"pyramid16") && strcmp(motion,"pyramid-window") &&
+                strcmp(motion,"pyramid-smooth")) ||
             !tpl || strcmp(tpl,"lookahead")) {
             fprintf(stderr,"error: --scd 1 requires a pyramid lookahead profile\n");
             return 2;
@@ -1446,8 +1485,21 @@ int main(int argc, char** argv) {
     else if (motion_profile && (!strcmp(motion_profile, "paired-anchor") || !strcmp(motion_profile, "paired-refs"))) lookahead = 1u;
     const char* dependency_mode = getenv("SVT_AV2_TEMPORAL_ALLOC");
     const int dependencies = dependency_mode && !strcmp(dependency_mode,"propagate");
-    const int full_window = motion_profile && !strcmp(motion_profile,"pyramid-window");
+    const int smooth_window = motion_profile && !strcmp(motion_profile, "pyramid-smooth");
+    const int full_window = smooth_window || (motion_profile && !strcmp(motion_profile,"pyramid-window"));
+    const char* camera_tail = getenv("SVT_AV2_GOP_CAMERA_TAIL");
+    const int dyadic_camera_tail = smooth_window && camera_tail && !strcmp(camera_tail, "dyadic");
+    const char* held_endpoint = getenv("SVT_AV2_GOP_HELD_ENDPOINT");
+    const int allow_held_endpoint = smooth_window && held_endpoint && !strcmp(held_endpoint, "midpoint-q");
+    const char* held_tail = getenv("SVT_AV2_GOP_HELD_TAIL");
+    const int held_tail_budget = smooth_window && held_tail && !strcmp(held_tail, "budget-only");
+    const char* terminal_exposure = getenv("SVT_AV2_GOP_TERMINAL_EXPOSURE");
     const unsigned max_group = full_window ? 32u : motion_profile && !strcmp(motion_profile, "pyramid16") ? 16u : 8u;
+    int32_t requested_span;
+    unsigned max_span = max_group;
+    if (max_group == 16u && !parse_int32(getenv("SVT_AV2_GOP_MAX_SPAN"), &requested_span) &&
+        requested_span >= 1 && requested_span <= 16 && !(requested_span & (requested_span - 1)))
+        max_span = (unsigned)requested_span;
     int root_policy = 0;
     if (max_group == 16u && dependency_mode) {
         if (!strcmp(dependency_mode,"direct-roots")) root_policy = 1;
@@ -1455,15 +1507,20 @@ int main(int argc, char** argv) {
     }
     const int reuse_qp = max_group!=16u || !dependency_mode ? 0 :
         !strcmp(dependency_mode,"local-reuse") ? 2 : !strcmp(dependency_mode,"reuse-drawing");
-    const unsigned tpl_extension = max_group >= 16u && dependency_mode && !strcmp(dependency_mode,"lookahead") ? 8u : 0u;
+    const int hold_root = dependency_mode && !strcmp(dependency_mode, "lookahead-hold");
+    const unsigned tpl_extension = max_group >= 16u && dependency_mode &&
+        (hold_root || !strcmp(dependency_mode,"lookahead")) ? 8u : 0u;
     const int spatial_tpl = tpl_extension || reuse_qp || root_policy || (max_group == 16u && dependency_mode && !strcmp(dependency_mode,"spatial"));
     const int tpl = spatial_tpl || (max_group == 16u && dependency_mode && !strcmp(dependency_mode,"regions"));
     /* Keep the buffered KEY in addition to one complete mini-GOP. */
     const unsigned capacity = max_group + (unsigned)tpl;
     const char* gop = getenv("SVT_AV2_GOP_SEARCH");
-    const int search_spans = full_window && gop && !strcmp(gop,"regions");
-    const int color_cuts = options.scd == 1 || (gop && !strcmp(gop,"scene-color"));
-    const int detect_drift = spatial_tpl && gop && (!strcmp(gop,"scene-drift") || !strcmp(gop,"scene-color"));
+    const char* power_rd = getenv("SVT_AV2_GOP_POWER_RD");
+    const int power_spans = max_group == 16u && max_span > 1u && power_rd && !strcmp(power_rd, "1");
+    const int search_spans = power_spans || (full_window && gop && !strcmp(gop,"regions"));
+    const int hold_pyramid = gop && !strcmp(gop, "scene-color-hold");
+    const int color_cuts = options.scd == 1 || hold_pyramid || (gop && !strcmp(gop,"scene-color"));
+    const int detect_drift = spatial_tpl && gop && (hold_pyramid || !strcmp(gop,"scene-drift") || !strcmp(gop,"scene-color"));
     const int detect_cuts = options.scd != 0 && spatial_tpl &&
         (color_cuts || detect_drift || (gop && !strcmp(gop,"scene")));
     const unsigned input_capacity = capacity + (detect_cuts && tpl_extension<2u ? 2u : tpl_extension);
@@ -1556,6 +1613,20 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
+                const int buffered_key = tpl && !i;
+                const int original_long_group = full_window && (!smooth_window ||
+                    app_smooth_group(group_input, group_count, frame_bytes, y4m.width, y4m.height, y4m.bit_depth));
+                const int held_group = allow_held_endpoint && detect_drift && buffered_key && !original_long_group &&
+                    group_count == max_group + (unsigned)buffered_key &&
+                    app_held_endpoint(group_input, group_count, analysis_count, frame_bytes,
+                        y4m.width, y4m.height, y4m.bit_depth);
+                const int long_group = original_long_group || held_group;
+                if (smooth_window && !long_group) {
+                    const unsigned short_limit = 16u + (unsigned)buffered_key;
+                    if (group_count > short_limit) group_count = short_limit;
+                    if (analysis_count > short_limit + tpl_extension)
+                        analysis_count = short_limit + tpl_extension;
+                }
                 unsigned changed_at[33] = {0};
                 int sparse = 0;
                 int reordered = group_count == max_group || (pyramid_tail && group_count > 1u);
@@ -1578,18 +1649,63 @@ int main(int argc, char** argv) {
                     sparse = drawing_runs && 2u*changes < group_count;
                     reordered = sparse ? 0 : motion_layers ? 2u*changes >= group_count :
                         pyramid_tail ? changes != 0u : changes >= 4u;
+                    /* Keep a shared future reference through near-identical
+                     * exposures. Exact holds can already repeat without
+                     * materializing hidden anchors. */
+                    if (hold_pyramid && tpl_extension && !reordered && !sparse && i && group_count >= 4u &&
+                        memcmp(frame_buffer, group_input, frame_bytes))
+                        reordered = 1;
                 }
+                /* Two near-identical terminal exposures can share a future
+                 * reference even when their first drawing changed abruptly. */
+                if (terminal_exposure && !strcmp(terminal_exposure,"pair") && smooth_window && i &&
+                    !reordered && group_count >= 2u && group_count <= 3u &&
+                    app_drawing_sad(frame_buffer,group_input,y4m.width,y4m.height,y4m.bit_depth)>2u*576u &&
+                    app_drawing_sad(group_input,group_input+frame_bytes,y4m.width,y4m.height,y4m.bit_depth)<=576u)
+                    reordered = 1;
                 unsigned span_at[33]={0};
-                if (search_spans && reordered && i && app_choose_spans(group_input,frame_buffer,frame_bytes,
-                        group_count,y4m.width,y4m.height,y4m.bit_depth,span_at)) { exit_code=7; break; }
-                const int buffered_key = tpl && !i;
+                const unsigned alignment = i ? i-1u : 0u;
+                if (search_spans && reordered && (i || (power_spans && buffered_key)) &&
+                    (!power_spans || !(alignment & 1u)) &&
+                    app_choose_spans(group_input+(unsigned)buffered_key*frame_bytes,
+                        buffered_key ? group_input : frame_buffer,frame_bytes,group_count-(unsigned)buffered_key,
+                        y4m.width,y4m.height,y4m.bit_depth,max_span,power_spans,alignment,span_at+buffered_key)) {
+                    exit_code=7;
+                    break;
+                }
+                unsigned held_tail_prefix = 0u;
+                if (held_tail_budget && i && reordered && !long_group && group_count >= 8u && !(group_count & 1u)) {
+                    /* Keep the previous drawing for the held prefix. The
+                     * changed exposure still has a normal future reference. */
+                    unsigned first = 0u;
+                    while (first < group_count && app_drawing_sad(frame_buffer, group_input + first * frame_bytes,
+                            y4m.width, y4m.height, y4m.bit_depth) <= 576u)
+                        ++first;
+                    if (first >= group_count / 2u && first + 2u <= group_count) {
+                        const uint8_t* drawing = group_input + first * frame_bytes;
+                        unsigned end = first + 1u;
+                        while (end < group_count && app_drawing_sad(drawing, group_input + end * frame_bytes,
+                                y4m.width, y4m.height, y4m.bit_depth) <= 576u)
+                            ++end;
+                        if (end == group_count && app_drawing_sad(frame_buffer, drawing,
+                                y4m.width, y4m.height, y4m.bit_depth) > 2u * 576u) {
+                            held_tail_prefix = first & ~1u;
+                        }
+                    }
+                }
                 group_order[0]=0;
                 group_hidden[0]=0;
                 for (unsigned j = (unsigned)buffered_key; j < group_count;) {
                     unsigned span = 1;
                     if (span_at[j]) span=span_at[j];
-                    else if (full_window && reordered && group_count-j >= 2u) span = (group_count-j) & ~1u;
-                    else if (reordered) while (span < max_group && span*2u <= group_count-j) span *= 2u;
+                    else if (long_group && reordered && group_count-j >= 2u &&
+                             !(dyadic_camera_tail && group_count-j < 16u))
+                        span = (group_count-j) & ~1u;
+                    else if (reordered) {
+                        const unsigned start = alignment+j-(unsigned)buffered_key;
+                        while (span < max_span && span*2u <= group_count-j &&
+                            (!power_spans || !(start % (span*2u)))) span *= 2u;
+                    }
                     for (unsigned k=0; k<span; ++k) {
                         const unsigned pos = svt_av2_pyramid_offset(span,k);
                         group_order[j+k] = j+pos-1u;
@@ -1599,9 +1715,55 @@ int main(int argc, char** argv) {
                 }
                 if (tpl) {
                     if (app_tpl_group(group_input,frame_buffer,frame_bytes,group_count,analysis_count,group_order,
-                            buffered_key,(int)y4m.width,(int)y4m.height,y4m.bit_depth,options.qp,group_qp,group_weights,root_policy,reuse_qp)) {
+                            buffered_key,(int)y4m.width,(int)y4m.height,y4m.bit_depth,options.qp,group_qp,
+                            group_weights,root_policy,reuse_qp,hold_root,0)) {
                         exit_code=7;
                         break;
+                    }
+                    if (held_group) {
+                        /* TPL for the key uses the original short prediction tree. */
+                        unsigned key_order[17] = {0};
+                        int key_reordered = 0;
+                        for (unsigned j=1u; j<17u && !key_reordered; ++j)
+                            key_reordered = changed_at[j] || (detect_drift &&
+                                app_drawing_sad(group_input, group_input+j*frame_bytes,
+                                    y4m.width, y4m.height, y4m.bit_depth)>576u);
+                        for (unsigned j=1u; j<17u; ++j)
+                            key_order[j] = key_reordered ? svt_av2_pyramid_offset(16u,j-1u) : j;
+                        const unsigned key_buffered = analysis_count < 17u+tpl_extension ?
+                            analysis_count : 17u+tpl_extension;
+                        if (app_tpl_group(group_input,frame_buffer,frame_bytes,17u,key_buffered,key_order,
+                                1,(int)y4m.width,(int)y4m.height,y4m.bit_depth,options.qp,group_qp,
+                                group_weights,root_policy,reuse_qp,hold_root,1)) {
+                            exit_code=7;
+                            break;
+                        }
+                        /* A settled endpoint does not carry the earlier drawing.
+                         * Retain the original lookahead budget on its midpoint. */
+                        int* midpoint_qp = &group_qp[2];
+                        *midpoint_qp = *midpoint_qp > 12 ? *midpoint_qp - 12 : 1;
+                    }
+                    if (held_group && getenv("SVT_AV2_ANCHOR_TRACE"))
+                        fprintf(stderr, "held_endpoint first=%u span=%u\n",
+                            frames_written+(unsigned)buffered_key, group_count-(unsigned)buffered_key);
+                    if (held_tail_prefix && group_hidden[0] && group_order[0] + 1u == group_count) {
+                        /* Price the changed drawing in a shorter tree while
+                         * preserving when the real hidden anchor is coded. */
+                        unsigned order[33];
+                        int split_qp[33];
+                        for (unsigned k = 0u; k < held_tail_prefix; ++k)
+                            order[k] = svt_av2_pyramid_offset(held_tail_prefix, k) - 1u;
+                        for (unsigned k = 0u; k < group_count - held_tail_prefix; ++k)
+                            order[held_tail_prefix + k] = held_tail_prefix +
+                                svt_av2_pyramid_offset(group_count - held_tail_prefix, k) - 1u;
+                        if (!app_tpl_group(group_input, frame_buffer, frame_bytes, group_count, analysis_count, order, 0,
+                                (int)y4m.width, (int)y4m.height, y4m.bit_depth, options.qp, split_qp, NULL,
+                                root_policy, reuse_qp, hold_root, 0) && split_qp[held_tail_prefix] > group_qp[0]) {
+                            if (getenv("SVT_AV2_ANCHOR_TRACE"))
+                                fprintf(stderr, "held_tail_budget display=%u original_q=%d split_q=%d\n",
+                                    frames_written + group_count, group_qp[0], split_qp[held_tail_prefix]);
+                            group_qp[0] = split_qp[held_tail_prefix];
+                        }
                     }
                 } else if (dependencies && i) app_dependency_qp(group_input,frame_buffer,frame_bytes,
                     group_count,group_order,(int)y4m.width,(int)y4m.height,y4m.bit_depth,options.qp,group_qp);

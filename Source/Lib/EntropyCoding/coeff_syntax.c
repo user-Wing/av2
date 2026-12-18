@@ -13,10 +13,12 @@
  * tables of cdf_tables_coeff.h (from avm/av2/common/entropy_inits_coeffs.h).
  */
 #include "coeff_syntax.h"
+#include "block_geometry.h"
 #include "entropy_models.h"
 #include "intra_ist.h"
 #include "intra_ist_modes.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include "cdf_tables.h"
 #include "cdf_tables_coeff.h"
@@ -185,6 +187,32 @@ const uint16_t* svt_av2_coeff_scan_view(SvtAv2TxSize tx_size) {
     return scans[tx_size];
 }
 
+enum { TX_AXES_BOTH, TX_AXIS_VERTICAL, TX_AXIS_HORIZONTAL };
+
+static uint32_t coeff_axis(uint32_t tx_type) {
+    if (tx_type <= SVT_AV2_TX_IDTX) return TX_AXES_BOTH;
+    return tx_type & 1u ? TX_AXIS_HORIZONTAL : TX_AXIS_VERTICAL;
+}
+
+const uint16_t* svt_av2_coeff_scan_for_type(SvtAv2TxSize tx_size, uint32_t tx_type) {
+    if (tx_type <= SVT_AV2_TX_IDTX) return svt_av2_coeff_scan_view(tx_size);
+    uint32_t slot = (uint32_t)tx_size;
+    if (tx_size == SVT_AV2_TX_32X16) slot = 3u;
+    else if (tx_size == SVT_AV2_TX_16X32) slot = 4u;
+    else if (slot > SVT_AV2_TX_16X16) return NULL;
+    if (tx_type > SVT_AV2_TX_H_FLIPADST) return NULL;
+    static _Thread_local uint16_t scans[2][5][512];
+    const uint32_t axis = coeff_axis(tx_type);
+    const uint32_t w = svt_av2_coeff_tx_width(tx_size), h = svt_av2_coeff_tx_height(tx_size);
+    uint16_t* scan = scans[axis - 1u][slot];
+    if (!scan[1]) {
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                scan[axis == TX_AXIS_VERTICAL ? y * w + x : x * h + y] = (uint16_t)(y * w + x);
+    }
+    return scan;
+}
+
 size_t svt_av2_coeff_scan_dct_dct(SvtAv2TxSize tx_size, uint16_t* scan) {
     if (!scan) return 0u;
     const uint16_t* order = svt_av2_coeff_scan_view(tx_size);
@@ -236,8 +264,9 @@ void svt_av2_coeff_neighbours_reset(SvtAv2CoeffNeighbours* nb) {
  * Context derivation (spec 8.3.2)
  * ========================================================================== */
 
-/* get_lf_limits(row, col, TX_CLASS_2D, plane) (5.20.7.27 p.230). */
-static int lf_limits_2d(int row, int col, uint32_t plane) {
+/* get_lf_limits(row, col, tx_class, plane) (5.20.7.27 p.230). */
+static int lf_limits(int row, int col, uint32_t plane, uint32_t axis) {
+    if (axis) return (axis == TX_AXIS_VERTICAL ? row : col) < 2;
     return (plane == 0u) ? ((row + col) < (int)SVT_AV2_LF_2D_LIM)
                          : ((row + col) < (int)SVT_AV2_LF_2D_LIM_UV);
 }
@@ -263,10 +292,16 @@ static uint32_t lower_levels_ctx_eob(uint32_t bwl, uint32_t height, uint32_t c) 
  * AVM's byte-offset reads land. Off-block neighbours hit zeroed padding, which
  * is exactly AVM's behaviour (clip_maxN[0] == 0).
  */
-static uint32_t nz_mag_2d(const uint8_t* lv, uint32_t bwl, int row, int col,
-                          uint32_t limit, uint32_t plane) {
+static uint32_t nz_mag(const uint8_t* lv, uint32_t bwl, int row, int col,
+                          uint32_t limit, uint32_t plane, uint32_t axis) {
     const int stride = (int)((1u << bwl) + SVT_AV2_TX_PAD_HOR);
     const int base = lvl_idx(row << bwl, bwl) + col;
+    if (axis) {
+        const int step = axis == TX_AXIS_VERTICAL ? stride : 1;
+        return min_u32(lv[base + 1], limit) + min_u32(lv[base + stride], limit) +
+            min_u32(lv[base + 2 * step], 3u) + min_u32(lv[base + 3 * step], 3u) +
+            min_u32(lv[base + 4 * step], 3u);
+    }
     uint32_t mag = 0u;
     const uint32_t references = plane == 0u ? SVT_AV2_SIG_REF_DIFF_OFFSET_NUM : 3u;
     for (uint32_t i = 0; i < references; ++i) {
@@ -277,8 +312,10 @@ static uint32_t nz_mag_2d(const uint8_t* lv, uint32_t bwl, int row, int col,
     return mag;
 }
 
-/* coeff_base lfCtx for plane 0, TX_CLASS_2D (8.3.2 p.600). */
-static uint32_t lf_ctx_2d(uint32_t ctx, uint32_t c, int row, int col) {
+/* coeff_base lfCtx for plane 0 (8.3.2 p.600). */
+static uint32_t lf_ctx(uint32_t ctx, uint32_t c, int row, int col, uint32_t axis) {
+    if (axis) return (axis == TX_AXIS_VERTICAL ? row : col) == 0 ?
+        min_u32(ctx, 6u) + 21u : min_u32(ctx, 4u) + 28u;
     if (c == 0u) {
         return min_u32(ctx, 8u);
     }
@@ -288,9 +325,10 @@ static uint32_t lf_ctx_2d(uint32_t ctx, uint32_t c, int row, int col) {
     return min_u32(ctx, 4u) + 16u;
 }
 
-/* coeff_base hfCtx for plane 0, TX_CLASS_2D (8.3.2 p.600). */
-static uint32_t hf_ctx_2d(uint32_t ctx, int row, int col) {
+/* coeff_base hfCtx for plane 0 (8.3.2 p.600). */
+static uint32_t hf_ctx(uint32_t ctx, int row, int col, uint32_t axis) {
     const uint32_t ctx2 = min_u32(ctx, 4u);
+    if (axis) return ctx2 + 15u;
     if ((row + col) < 6) {
         return ctx2;
     }
@@ -317,11 +355,17 @@ static uint32_t uv_ctx_2d(uint32_t ctx, uint32_t plane) {
 /* get_br_ctx / get_br_lf_ctx (spec 8.3.2 p.603, TX_CLASS_2D). The `is_lf`
  * argument selects the low-frequency branch, exactly as the spec's
  * "if (isLf) ctx = mag + 7 else ctx = mag" (p.603 line 360). */
-static uint32_t br_ctx_2d(const uint8_t* lv, uint32_t bwl, int row, int col,
-                          uint32_t plane, int is_lf) {
+static uint32_t br_ctx(const uint8_t* lv, uint32_t bwl, int row, int col,
+                          uint32_t plane, int is_lf, uint32_t axis) {
     const uint32_t clip = SVT_AV2_MAX_BASE_BR_RANGE - 1u; /* 5 */
     const int stride = (int)((1u << bwl) + SVT_AV2_TX_PAD_HOR);
     const int base = lvl_idx(row << bwl, bwl) + col;
+    if (axis) {
+        const int third = axis == TX_AXIS_VERTICAL ? 2 * stride : 2;
+        const uint32_t sum = min_u32(lv[base + 1], clip) + min_u32(lv[base + stride], clip) +
+            min_u32(lv[base + third], clip);
+        return min_u32((sum + 1u) >> 1u, 6u) + (is_lf ? 7u : 0u);
+    }
     uint32_t mag = 0u;
     for (uint32_t i = 0; i < 3u; ++i) {
         const uint32_t v =
@@ -666,12 +710,29 @@ static int emit_ist(SvtAv2EntropyEncoder* enc, uint32_t q_ctx, uint32_t model,
     return emit_sym(enc, model, cdf, nsyms, symbol);
 }
 
-int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
+int svt_av2_coeff_hidden_parity(const int32_t* qcoeff, const uint16_t* scan, uint32_t eob) {
+    uint32_t nonzero = 0u, sum = 0u;
+    for (uint32_t i = 1u; i < eob; ++i) {
+        const int32_t value = qcoeff[scan[i]];
+        const uint32_t level = (uint32_t)(value < 0 ? -(int64_t)value : value);
+        nonzero += level != 0u;
+        sum += min_u32(level, SVT_AV2_MAX_BASE_BR_RANGE);
+    }
+    return nonzero >= 4u ? (int)(sum & 1u) : -1;
+}
+
+static uint32_t tcq_low_level(uint32_t level, int is_lf) {
+    const uint32_t max_br = is_lf ? 8u : 6u;
+    return min_u32(level, max_br - (level & 1u));
+}
+
+int svt_av2_coeff_write_block_tools(SvtAv2EntropyEncoder* enc,
                               const SvtAv2CoeffPlaneInfo* plane_info,
                               uint8_t eob_u_nonzero, const int32_t* qcoeff,
                               SvtAv2CoeffNeighbours* nb, uint32_t q_ctx, uint32_t is_inter,
                               uint32_t reduced_tx_set, uint32_t tx_type, uint32_t intra_mode,
-                              uint32_t enable_ist, uint32_t ist) {
+                              uint32_t enable_ist, uint32_t ist, uint32_t allow_parity_hiding, uint32_t use_tcq,
+                              uint32_t cctx_enabled, uint32_t cctx_type) {
     if (enc == NULL || plane_info == NULL || qcoeff == NULL || nb == NULL) {
         return SVT_AV2_COEFF_ERR_NULL;
     }
@@ -689,7 +750,23 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
         pi->x4 >= pi->units_w || pi->y4 >= pi->units_h) {
         return SVT_AV2_COEFF_ERR_UNSUPPORTED;
     }
-    if (tx_type != 0u && (tx_type > (M6_FLIP_TX ? 8u : 3u) || is_inter || pi->plane != 0u ||
+    const int idtx = tx_type == SVT_AV2_TX_IDTX;
+    const int rect_adst = is_inter && pi->plane == 0u &&
+        ((pi->tx_size == SVT_AV2_TX_32X16 && (tx_type == 1u || (M6_FLIP_TX && tx_type == 4u))) ||
+         (pi->tx_size == SVT_AV2_TX_16X32 && (tx_type == 2u || (M6_FLIP_TX && tx_type == 5u))));
+    const int rect_identity = is_inter && pi->plane == 0u &&
+        ((pi->tx_size == SVT_AV2_TX_32X16 && tx_type == SVT_AV2_TX_H_DCT) ||
+         (pi->tx_size == SVT_AV2_TX_16X32 && tx_type == SVT_AV2_TX_V_DCT));
+    const uint32_t axis = coeff_axis(tx_type);
+    const int square_primary = is_inter && pi->plane == 0u && reduced_tx_set == 0u &&
+        pi->tx_size <= SVT_AV2_TX_16X16 && (tx_type <= (M6_FLIP_TX ? 8u : 3u) ||
+        (axis && tx_type <= (pi->tx_size == SVT_AV2_TX_16X16 ? SVT_AV2_TX_H_DCT :
+            M6_FLIP_TX ? SVT_AV2_TX_H_FLIPADST : SVT_AV2_TX_H_ADST)));
+    if (idtx && (!is_inter || (reduced_tx_set != 2u && reduced_tx_set != 0u) || pi->plane != 0u ||
+        pi->tx_size > SVT_AV2_TX_32X32))
+        return SVT_AV2_COEFF_ERR_UNSUPPORTED;
+    if (tx_type != 0u && !idtx && !rect_adst && !rect_identity && !square_primary &&
+        (tx_type > (M6_FLIP_TX ? 8u : 3u) || is_inter || pi->plane != 0u ||
         (pi->tx_size > SVT_AV2_TX_16X16 &&
          !(reduced_tx_set == 0u && (pi->tx_size == SVT_AV2_TX_8X16 || pi->tx_size == SVT_AV2_TX_16X8))) ||
         reduced_tx_set > 1u ||
@@ -697,11 +774,12 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
         (reduced_tx_set == 0u && pi->tx_size == SVT_AV2_TX_4X4 && intra_mode == 7u && tx_type == 1u)))
         return SVT_AV2_COEFF_ERR_UNSUPPORTED;
 #if M6_FLIP_TX
-    if (tx_type>3u && svt_av2_intra_tx_symbol(intra_mode,
+    if (tx_type>3u && !idtx && !rect_adst && !rect_identity && !square_primary && svt_av2_intra_tx_symbol(intra_mode,
         svt_av2_coeff_tx_width(pi->tx_size),svt_av2_coeff_tx_height(pi->tx_size),tx_type)>=7u)
         return SVT_AV2_COEFF_ERR_UNSUPPORTED;
 #endif
     const uint32_t plane = pi->plane;
+    const int tcq = use_tcq && plane == 0u && !axis;
     const SvtAv2TxSize tx_size = pi->tx_size;
 
     CoeffBlk cb;
@@ -717,19 +795,26 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
     cb.txs_ctx = svt_av2_coeff_tx_sz_ctx(tx_size);
     cb.eob_multi_size = eob_multi_size_of(tx_size);
 
-    cb.scan = svt_av2_coeff_scan_view(tx_size);
+    cb.scan = svt_av2_coeff_scan_for_type(tx_size, tx_type);
     /* --- 1. all_zero (5.20.7.27 p.224; CDF 8.3.2 p.598) ------------------ */
     cb.eob = svt_av2_coeff_find_eob(qcoeff, cb.scan, cb.count);
-    const uint32_t ist_mode = enable_ist ? svt_av2_ist_mode(intra_mode) : 12u;
-    const int ist_signal = enable_ist && !is_inter && pi->plane == 0u &&
-        ist_mode < 12u && cb.eob > 1u &&
-        cb.eob <= svt_av2_ist_eob_limit(cb.ctx_w, cb.ctx_h, tx_type);
+    const int cctx_signaled = cctx_enabled && plane == 1u && cb.eob > (is_inter ? 0u : 1u);
+    if (cctx_type && (!cctx_signaled || cctx_type > 6u)) return SVT_AV2_COEFF_ERR_UNSUPPORTED;
+    const int hidden_parity = allow_parity_hiding && plane == 0u && !tcq && !idtx && cb.eob > 4u ?
+        svt_av2_coeff_hidden_parity(qcoeff, cb.scan, cb.eob) : -1;
+    if (hidden_parity >= 0 && ((uint32_t)qcoeff[0] & 1u) != (uint32_t)hidden_parity)
+        return SVT_AV2_COEFF_ERR_UNSUPPORTED;
+    const uint32_t ist_mode = enable_ist && !is_inter ? svt_av2_ist_mode(intra_mode) : 12u;
+    const int ist_signal = enable_ist && plane == 0u &&
+        (is_inter ? cb.eob >= 4u && cb.eob <= svt_av2_inter_ist_eob_limit(cb.ctx_w, cb.ctx_h, tx_type) :
+            ist_mode < 12u && cb.eob > 1u && cb.eob <= svt_av2_ist_eob_limit(cb.ctx_w, cb.ctx_h, tx_type));
     if (ist && (!ist_signal || cb.ctx_w < 8u || cb.ctx_h < 8u ||
-        svt_av2_ist_set(ist) < (tx_type == 3u ? 7u : 0u) ||
-        svt_av2_ist_set(ist) >= (tx_type == 3u ? 11u : 7u)))
+        (is_inter ? svt_av2_ist_set(ist) != 0u :
+            svt_av2_ist_set(ist) < (tx_type == 3u ? 7u : 0u) ||
+            svt_av2_ist_set(ist) >= (tx_type == 3u ? 11u : 7u))))
         return SVT_AV2_COEFF_ERR_UNSUPPORTED;
     /* Intra EOB=1 implies DCT_DCT in the frozen decoder. */
-    if (tx_type != 0u && cb.eob == 1u) return SVT_AV2_COEFF_ERR_UNSUPPORTED;
+    if (tx_type != 0u && !is_inter && cb.eob == 1u) return SVT_AV2_COEFF_ERR_UNSUPPORTED;
     const uint32_t az_symbol = (cb.eob == 0u) ? 1u : 0u;
     {
         int st;
@@ -791,8 +876,8 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
 
     const uint32_t stride = cb.width + SVT_AV2_TX_PAD_HOR;
     cb.lv = cb.lv_buf + SVT_AV2_TX_PAD_TOP * stride;
-    /* The significance and magnitude contexts reach at most two rows below the block. */
-    memset(cb.lv, 0, (size_t)(cb.height + 2u) * stride);
+    const uint32_t padding = axis == TX_AXIS_VERTICAL ? 4u : 2u;
+    memset(cb.lv, 0, (size_t)(cb.height + padding) * stride);
 
     /* --- 2. eob token, eob_extra, eob_pt_*_extra (5.20.7.27 p.225) ------- */
     {
@@ -887,32 +972,54 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
         }
         if (st != 0) return st;
     }
-    /* Inter DCT_IDTX reduced set: DCT_DCT is symbol one, uniform binary.
-     * Intra DCT and 64x64 transforms are implied; chroma inherits luma type. */
+    /* Large square transforms retain DCT_IDTX. Below 32x32, the full
+     * inter sets first select a group of kernels, then the member. */
     if (is_inter && plane == 0u && cb.ctx_w <= 32u && cb.ctx_h <= 32u) {
         const uint32_t diag = ((cb.eob - 1u) >> cb.bwl) + ((cb.eob - 1u) & (cb.width - 1u));
         const uint32_t ectx = diag < 2u ? 1u : diag > cb.width + cb.height - 4u ? 2u : 0u;
         int st;
         if (cb.ctx_w != cb.ctx_h) {
-            /* LONG_SIDE_32 signals DCT on the long axis, then DCT on the
-             * short axis with its own last-position context. */
+            /* LONG_SIDE_32 retains DCT on the long axis and selects the
+             * short-axis kernel with its own last-position context. */
             static const uint16_t long_cdf = 128u;
             static const uint16_t short_cdf[3][3] = {
                 {21212u,27810u,32748u}, {31614u,32529u,32748u}, {15407u,26475u,32732u}};
             st = emit_sym(enc, SVT_AV2_MODEL_INTER_LONG_TX32, &long_cdf, 2u, 1u);
-            if (!st) st = emit_sym(enc, SVT_AV2_MODEL_INTER_LONG_TX16 + ectx, short_cdf[ectx], 4u, 0u);
+            const uint32_t short_type = rect_identity ? 3u : rect_adst ? (tx_type > 3u ? 2u : 1u) : 0u;
+            if (!st) st = emit_sym(enc, SVT_AV2_MODEL_INTER_LONG_TX16 + ectx, short_cdf[ectx], 4u, short_type);
+        } else if (reduced_tx_set == 0u && tx_size < SVT_AV2_TX_32X32) {
+            static const uint8_t symbol[2][16] = {
+                {7u,8u,9u,12u,10u,11u,13u,14u,15u,0u,1u,2u,3u,4u,5u,6u},
+                {3u,4u,5u,8u,6u,7u,9u,10u,11u,0u,1u,2u}
+            };
+            const uint32_t set = tx_size == SVT_AV2_TX_16X16;
+            const uint32_t index = symbol[set][tx_type], upper = index >= 8u;
+            uint32_t model = SVT_AV2_MODEL_INTER_TX_SET + (set * 3u + ectx) * 4u + (uint32_t)tx_size;
+            st = svt_av2_entropy_encode_default_model(enc, q_ctx, model, 2u, upper);
+            model = upper ? (set ? SVT_AV2_MODEL_INTER_TX_OFFSET4 : SVT_AV2_MODEL_INTER_TX_OFFSET8) + ectx :
+                SVT_AV2_MODEL_INTER_TX_INDEX + set * 3u + ectx;
+            if (!st) st = svt_av2_entropy_encode_default_model(enc, q_ctx, model,
+                upper && set ? 4u : 8u, index & 7u);
+            if (st != 0) return st == SVT_AV2_ENTROPY_ERROR_NO_SPACE ?
+                SVT_AV2_COEFF_ERR_NO_SPACE : SVT_AV2_COEFF_ERR_UNSUPPORTED;
         } else {
             const uint16_t cdf = 16384u;
-            st = emit_sym(enc, SVT_AV2_MODEL_INTER_TX + ectx * 4u + (uint32_t)pi->tx_size, &cdf, 2u, 1u);
+            st = emit_sym(enc, SVT_AV2_MODEL_INTER_TX + ectx * 4u + (uint32_t)pi->tx_size, &cdf, 2u, !idtx);
         }
+        if (st != 0) return st;
+    }
+    if (cctx_signaled) {
+        static const uint16_t cdf[6] = {14350u, 14836u, 16054u, 17075u, 19408u, 28530u};
+        const int st = emit_sym(enc, SVT_AV2_MODEL_CCTX_TYPE, cdf, 7u, cctx_type);
         if (st != 0) return st;
     }
     if (ist_signal) {
         uint32_t context = 0u;
         for (uint32_t side = 4u; side < min_u32(cb.ctx_w, cb.ctx_h); side *= 2u) ++context;
-        int st = emit_ist(enc, q_ctx, SVT_AV2_MODEL_INTRA_IST + context, 4u,
+        const uint32_t model = is_inter ? SVT_AV2_MODEL_INTER_IST : SVT_AV2_MODEL_INTRA_IST;
+        int st = emit_ist(enc, q_ctx, model + context, 4u,
             ist ? svt_av2_ist_type(ist) : 0u);
-        if (st == 0 && ist) {
+        if (st == 0 && ist && !is_inter) {
             const uint32_t set = svt_av2_ist_set(ist);
             st = tx_type == 3u ?
                 emit_ist(enc, q_ctx, SVT_AV2_MODEL_IST_SET_ADST, 4u,
@@ -923,16 +1030,17 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
         if (st != 0) return st;
     }
     /* --- 3. magnitudes, scan order c = eob-1 down to 1 (5.20.7.27 p.228) -- */
+    uint32_t tcq_state = 0u;
     for (uint32_t c = cb.eob - 1u; c > 0u; --c) {
         const uint32_t pos = cb.scan[c];
         const int row = (int)(pos >> cb.bwl);
         const int col = (int)(pos - ((uint32_t)row << cb.bwl));
         const int is_eob = (c == (cb.eob - 1u));
-        const int is_lf = lf_limits_2d(row, col, plane);
+        const int is_lf = lf_limits(row, col, plane, axis);
         const int64_t qv = (int64_t)qcoeff[pos];
         const uint32_t level = (uint32_t)((qv < 0) ? -qv : qv);
-        const uint32_t mag = nz_mag_2d(cb.lv, cb.bwl, row, col,
-                                       (is_lf && is_eob) ? 3u : (is_lf ? 5u : 3u), plane);
+        const uint32_t low = tcq ? tcq_low_level(level, is_lf) : level;
+        const uint32_t mag = nz_mag(cb.lv, cb.bwl, row, col, is_lf ? 5u : 3u, plane, axis);
         const uint32_t ctx = (mag + 1u) >> 1;
 
         uint32_t sym;
@@ -989,19 +1097,15 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
                 sym = min_u32(level, 3u);
             }
         } else if (is_lf) {
-            cdf = svt_av2_cdf_coeff_base_lf_by_qctx[q_ctx] +
-                  (((size_t)cb.txs_ctx * 33u + lf_ctx_2d(ctx, c, row, col)) *
-                   2u) *
-                      (SVT_AV2_SYMS_COEFF_BASE_LF - 1u);
-            model = SVT_AV2_MODEL_LF + (uint32_t)((((size_t)cb.txs_ctx * 33u + lf_ctx_2d(ctx, c, row, col)) *
-                   2u));
+            const uint32_t index = (cb.txs_ctx * 33u + lf_ctx(ctx, c, row, col, axis)) * 2u + ((tcq_state >> 1u) & 1u);
+            cdf = svt_av2_cdf_coeff_base_lf_by_qctx[q_ctx] + index * (SVT_AV2_SYMS_COEFF_BASE_LF - 1u);
+            model = SVT_AV2_MODEL_LF + index;
             ns = SVT_AV2_SYMS_COEFF_BASE_LF;
             sym = min_u32(level, SVT_AV2_LF_BASE_SYMBOLS - 1u);
         } else {
-            cdf = svt_av2_cdf_coeff_base_by_qctx[q_ctx] +
-                  (((size_t)cb.txs_ctx * 20u + hf_ctx_2d(ctx, row, col)) * 2u) *
-                      (SVT_AV2_SYMS_COEFF_BASE - 1u);
-            model = SVT_AV2_MODEL_BASE + (uint32_t)((((size_t)cb.txs_ctx * 20u + hf_ctx_2d(ctx, row, col)) * 2u));
+            const uint32_t index = (cb.txs_ctx * 20u + hf_ctx(ctx, row, col, axis)) * 2u + ((tcq_state >> 1u) & 1u);
+            cdf = svt_av2_cdf_coeff_base_by_qctx[q_ctx] + index * (SVT_AV2_SYMS_COEFF_BASE - 1u);
+            model = SVT_AV2_MODEL_BASE + index;
             ns = SVT_AV2_SYMS_COEFF_BASE;
             sym = min_u32(level, 3u);
         }
@@ -1018,7 +1122,7 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
         const uint32_t base_levels =
             is_lf ? SVT_AV2_LF_NUM_BASE_LEVELS : SVT_AV2_NUM_BASE_LEVELS;
         if (level > base_levels && !(is_lf && plane > 0u)) {
-            const uint32_t brc = br_ctx_2d(cb.lv, cb.bwl, row, col, plane, is_lf);
+            const uint32_t brc = br_ctx(cb.lv, cb.bwl, row, col, plane, is_lf, axis);
             const uint16_t* br_cdf;
             uint32_t br_model;
             if (plane > 0u) {
@@ -1034,27 +1138,34 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
                          (size_t)brc * (SVT_AV2_SYMS_COEFF_BR - 1u);
                 br_model = SVT_AV2_MODEL_BR + (uint32_t)((size_t)brc);
             }
-            const int st = write_low_range(enc, br_model, br_cdf, level, is_lf, plane);
+            const int st = write_low_range(enc, br_model, br_cdf, low, is_lf, plane);
             if (st != SVT_AV2_COEFF_OK) {
                 return st;
             }
         }
         cb.lv[lvl_idx((int)pos, cb.bwl)] =
-            (uint8_t)((level > 255u) ? 255u : level);
+            (uint8_t)min_u32(low, 255u);
+        if (tcq) tcq_state = svt_av2_tcq_next_state(tcq_state, level);
     }
 
     /* --- 4. DC magnitude, c = 0 (5.20.7.27 p.228) ------------------------ */
-    {
+    if (hidden_parity >= 0) {
+        const uint32_t level = (uint32_t)(qcoeff[0] < 0 ? -(int64_t)qcoeff[0] : qcoeff[0]);
+        const uint32_t mag = nz_mag(cb.lv, cb.bwl, 0, 0, 3u, 0u, axis);
+        const uint32_t context = min_u32((mag + 1u) >> 1, 4u);
+        const int st = emit_ist(enc, q_ctx, SVT_AV2_MODEL_BASE_PARITY + context, 4u, min_u32(level >> 1, 3u));
+        if (st != 0) return st;
+    } else {
         const uint32_t c = 0u;
         const uint32_t pos = cb.scan[0];
         const int row = (int)(pos >> cb.bwl);
         const int col = (int)(pos - ((uint32_t)row << cb.bwl));
         const int is_eob = (cb.eob == 1u);
-        const int is_lf = lf_limits_2d(row, col, plane);
+        const int is_lf = lf_limits(row, col, plane, axis);
         const int64_t qv = (int64_t)qcoeff[pos];
         const uint32_t level = (uint32_t)((qv < 0) ? -qv : qv);
-        const uint32_t mag = nz_mag_2d(cb.lv, cb.bwl, row, col,
-                                       (is_lf && is_eob) ? 3u : (is_lf ? 5u : 3u), plane);
+        const uint32_t low = tcq ? tcq_low_level(level, is_lf) : level;
+        const uint32_t mag = nz_mag(cb.lv, cb.bwl, row, col, is_lf ? 5u : 3u, plane, axis);
         const uint32_t ctx = (mag + 1u) >> 1;
 
         uint32_t sym;
@@ -1110,17 +1221,15 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
                 sym = min_u32(level, 3u);
             }
         } else if (is_lf) {
-            cdf = svt_av2_cdf_coeff_base_lf_by_qctx[q_ctx] +
-                  (((size_t)cb.txs_ctx * 33u + lf_ctx_2d(ctx, c, row, col)) * 2u) *
-                      (SVT_AV2_SYMS_COEFF_BASE_LF - 1u);
-            model = SVT_AV2_MODEL_LF + (uint32_t)((((size_t)cb.txs_ctx * 33u + lf_ctx_2d(ctx, c, row, col)) * 2u));
+            const uint32_t index = (cb.txs_ctx * 33u + lf_ctx(ctx, c, row, col, axis)) * 2u + ((tcq_state >> 1u) & 1u);
+            cdf = svt_av2_cdf_coeff_base_lf_by_qctx[q_ctx] + index * (SVT_AV2_SYMS_COEFF_BASE_LF - 1u);
+            model = SVT_AV2_MODEL_LF + index;
             ns = SVT_AV2_SYMS_COEFF_BASE_LF;
             sym = min_u32(level, SVT_AV2_LF_BASE_SYMBOLS - 1u);
         } else {
-            cdf = svt_av2_cdf_coeff_base_by_qctx[q_ctx] +
-                  (((size_t)cb.txs_ctx * 20u + hf_ctx_2d(ctx, row, col)) * 2u) *
-                      (SVT_AV2_SYMS_COEFF_BASE - 1u);
-            model = SVT_AV2_MODEL_BASE + (uint32_t)((((size_t)cb.txs_ctx * 20u + hf_ctx_2d(ctx, row, col)) * 2u));
+            const uint32_t index = (cb.txs_ctx * 20u + hf_ctx(ctx, row, col, axis)) * 2u + ((tcq_state >> 1u) & 1u);
+            cdf = svt_av2_cdf_coeff_base_by_qctx[q_ctx] + index * (SVT_AV2_SYMS_COEFF_BASE - 1u);
+            model = SVT_AV2_MODEL_BASE + index;
             ns = SVT_AV2_SYMS_COEFF_BASE;
             sym = min_u32(level, 3u);
         }
@@ -1133,7 +1242,7 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
         const uint32_t base_levels =
             is_lf ? SVT_AV2_LF_NUM_BASE_LEVELS : SVT_AV2_NUM_BASE_LEVELS;
         if (level > base_levels && !(is_lf && plane > 0u)) {
-            const uint32_t brc = br_ctx_2d(cb.lv, cb.bwl, row, col, plane, is_lf);
+            const uint32_t brc = br_ctx(cb.lv, cb.bwl, row, col, plane, is_lf, axis);
             const uint16_t* br_cdf;
             uint32_t br_model;
             if (plane > 0u) {
@@ -1149,7 +1258,7 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
                          (size_t)brc * (SVT_AV2_SYMS_COEFF_BR - 1u);
                 br_model = SVT_AV2_MODEL_BR + (uint32_t)((size_t)brc);
             }
-            const int st = write_low_range(enc, br_model, br_cdf, level, is_lf, plane);
+            const int st = write_low_range(enc, br_model, br_cdf, low, is_lf, plane);
             if (st != SVT_AV2_COEFF_OK) {
                 return st;
             }
@@ -1165,23 +1274,20 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
             const uint32_t pos = cb.scan[c];
             const int row = (int)(pos >> cb.bwl);
             const int col = (int)(pos - ((uint32_t)row << cb.bwl));
-            const int is_lf = lf_limits_2d(row, col, plane);
+            const int is_lf = lf_limits(row, col, plane, axis);
             const int64_t qv = (int64_t)qcoeff[pos];
             const uint32_t level = (uint32_t)((qv < 0) ? -qv : qv);
             if (level == 0u) {
                 continue;
             }
 
-            /* sign: dc_sign for the luma DC (c == 0), raw sign_bit otherwise
-             * (5.20.7.27 p.228). Only TX_CLASS_2D is reachable this round. */
-            if (c == 0u && plane == 0u) {
-                const uint32_t sctx = dc_sign_ctx_of(nb, pi);
-                /* plane_type = 0 (luma), isHidden = 0. */
-                const uint16_t* dsc = svt_av2_cdf_dc_sign_by_qctx[q_ctx] +
-                                      ((size_t)0 * 2u + 0u) * 3u *
-                                          (SVT_AV2_SYMS_DC_SIGN - 1u) +
-                                      (size_t)sctx * (SVT_AV2_SYMS_DC_SIGN - 1u);
-                const int st = emit_sym(enc, SVT_AV2_MODEL_DC_SIGN + sctx, dsc, SVT_AV2_SYMS_DC_SIGN,
+            const int dc = c == 0u || (axis == TX_AXIS_VERTICAL && !row) ||
+                (axis == TX_AXIS_HORIZONTAL && !col);
+            if (dc && plane == 0u) {
+                const uint32_t sctx = c == 0u ? dc_sign_ctx_of(nb, pi) : 0u;
+                const uint32_t sign_row = sctx + (hidden_parity >= 0 ? 3u : 0u);
+                const uint16_t* dsc = svt_av2_cdf_dc_sign_by_qctx[q_ctx] + sign_row * (SVT_AV2_SYMS_DC_SIGN - 1u);
+                const int st = emit_sym(enc, SVT_AV2_MODEL_DC_SIGN + sign_row, dsc, SVT_AV2_SYMS_DC_SIGN,
                                         (qv < 0) ? 1u : 0u);
                 if (st != SVT_AV2_COEFF_OK) {
                     return st;
@@ -1207,8 +1313,15 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
             if (level > (uint32_t)svt_av2_coeff_max_level()) {
                 return SVT_AV2_COEFF_ERR_LEVEL_RANGE;
             }
-            if (level >= max_level) {
-                const int st = write_high_range(enc, level - max_level,
+            if (c == 0u && hidden_parity >= 0) {
+                if (level >= 6u) {
+                    int32_t half_hr = hr_level_avg >> 1;
+                    const int st = write_high_range(enc, (level >> 1) - 3u, &half_hr);
+                    if (st != 0) return st;
+                }
+            } else if (level >= max_level - (uint32_t)tcq) {
+                const uint32_t high = tcq ? (level - tcq_low_level(level, is_lf)) >> 1u : level - max_level;
+                const int st = write_high_range(enc, high,
                                                 &hr_level_avg);
                 if (st != SVT_AV2_COEFF_OK) {
                     return st;
@@ -1246,6 +1359,15 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
     }
 
     return SVT_AV2_COEFF_OK;
+}
+
+int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
+    const SvtAv2CoeffPlaneInfo* pi, uint8_t eob_u_nonzero, const int32_t* qcoeff,
+    SvtAv2CoeffNeighbours* nb, uint32_t q_ctx, uint32_t is_inter,
+    uint32_t reduced_tx_set, uint32_t tx_type, uint32_t intra_mode,
+    uint32_t enable_ist, uint32_t ist) {
+    return svt_av2_coeff_write_block_tools(enc, pi, eob_u_nonzero, qcoeff, nb,
+        q_ctx, is_inter, reduced_tx_set, tx_type, intra_mode, enable_ist, ist, 0u, 0u, 0u, 0u);
 }
 
 int svt_av2_coeff_write_block_transform_intra(SvtAv2EntropyEncoder* enc,

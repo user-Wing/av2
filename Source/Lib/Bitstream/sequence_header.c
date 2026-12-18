@@ -78,6 +78,24 @@ void svt_av2_sequence_header_config_default(SvtAv2SequenceHeaderConfig* cfg,
         return;
     }
     cfg->order_hint_bits = 8u;
+    cfg->max_drl_bits_minus_one = 0u;
+    cfg->drl_reorder = 0u;
+    cfg->enable_refmvbank = 0u;
+    cfg->num_same_ref_compound = 0u;
+    cfg->enable_bawp = 0u;
+    cfg->enable_parity_hiding = 0u;
+    cfg->enable_frame_tcq = 0u;
+    cfg->enable_flex_mvres = 0u;
+    cfg->enable_adaptive_mvd = 0u;
+    cfg->enable_mvd_sign_derive = 0u;
+    cfg->enable_cwp = 0u;
+    cfg->enable_masked_compound = 0u;
+    cfg->enable_cctx = 0u;
+    cfg->enable_interintra = 0u;
+    cfg->enable_inter_ist = 0u;
+    cfg->enable_inter_ddt = 0u;
+    cfg->enable_short_refresh = 0u;
+    cfg->enable_global_motion = 0u;
     cfg->seq_header_id = 0u;
     cfg->seq_profile_idc = SVT_AV2_SEQ_PROFILE_MAIN_420_10_IP0;
     cfg->seq_level_idx = 0u;
@@ -102,6 +120,7 @@ void svt_av2_sequence_header_config_default(SvtAv2SequenceHeaderConfig* cfg,
     cfg->enable_cdef = 0u;
     cfg->enable_pc_wiener = 0u;
     cfg->dual_ref = cfg->pyramid_slots = 0u;
+    cfg->enable_ref_frame_mvs = cfg->reduced_ref_frame_mvs_mode = 0u;
 }
 
 /* Shared body validation (everything the M1 subset checks except the
@@ -111,6 +130,12 @@ void svt_av2_sequence_header_config_default(SvtAv2SequenceHeaderConfig* cfg,
 static int seq_validate_config(const SvtAv2SequenceHeaderConfig* cfg,
                               uint32_t* width_bits,
                               uint32_t* height_bits) {
+    if (cfg->enable_ref_frame_mvs > 1u ||
+        cfg->reduced_ref_frame_mvs_mode > cfg->enable_ref_frame_mvs)
+        return SVT_AV2_BW_ERROR_RANGE;
+    if (cfg->enable_ref_frame_mvs && (!cfg->low_delay_p || cfg->use_128x128_superblock ||
+                                     cfg->use_256x256_superblock))
+        return SVT_AV2_BW_ERROR_UNSUPPORTED;
     if (cfg->low_delay_p > 1u || cfg->dual_ref > 1u || cfg->chroma_dct_only > 1u || cfg->enable_cfl_intra > 1u || cfg->enable_mrls > 1u || cfg->enable_mhccp > 1u || cfg->enable_intra_ist > 1u ||
         cfg->uv_delta_q < -23 || cfg->uv_delta_q > 8 || cfg->enable_gdf > 1u || cfg->enable_cdef > 1u || cfg->enable_ibp > 1u || cfg->enable_intra_edge_filter > 1u) return SVT_AV2_BW_ERROR_RANGE;
     if (cfg->pyramid_slots && ((cfg->pyramid_slots < 4u || cfg->pyramid_slots > 6u) || !cfg->dual_ref)) return SVT_AV2_BW_ERROR_RANGE;
@@ -161,7 +186,16 @@ static int seq_validate_config(const SvtAv2SequenceHeaderConfig* cfg,
 int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
                                        const SvtAv2SequenceHeaderConfig* cfg) {
     if (cfg != NULL && (!cfg->order_hint_bits || cfg->order_hint_bits > 16u ||
-        cfg->enable_ccso64 || cfg->enable_pc_wiener || cfg->enable_cdef)) return SVT_AV2_BW_ERROR_RANGE;
+        cfg->max_drl_bits_minus_one >= SVT_AV2_SEQ_MAX_DRL_BITS_MINUS_1_N || cfg->drl_reorder > 2u ||
+        cfg->enable_refmvbank > 1u || cfg->num_same_ref_compound > 2u ||
+        cfg->enable_bawp > 1u ||
+        cfg->enable_ccso64 > 1u || cfg->enable_pc_wiener > 1u ||
+        cfg->enable_cdef > 1u || cfg->enable_parity_hiding > 1u || cfg->enable_frame_tcq > 1u ||
+        cfg->enable_flex_mvres > 1u || cfg->enable_cwp > 1u || cfg->enable_inter_ist > 1u ||
+        cfg->enable_inter_ddt > 1u ||
+        cfg->enable_short_refresh > 1u || cfg->enable_masked_compound > 1u || cfg->enable_cctx > 1u ||
+        cfg->enable_interintra > 1u || cfg->enable_adaptive_mvd > 1u || cfg->enable_mvd_sign_derive > 1u))
+        return SVT_AV2_BW_ERROR_RANGE;
     if (bw == NULL || cfg == NULL) {
         return SVT_AV2_BW_ERROR_NULL;
     }
@@ -307,31 +341,36 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
      * PDF text layer does not contain this syntax body. In particular
      * enable_refmvbank / the enable_drl_reorder bit come AFTER the motion-mode
      * flags and order_hint_bits_minus_1 (decodeframe.c:6043-6048). */
-    /* seq_enabled_motion_modes[mode] for mode = INTERINTRA..MOTION_MODES-1 (four modes).
-     * All 0 => motion_mode_enabled == 0, so seq_frame_motion_modes_present_flag
-     * and enable_six_param_warp_delta are not written. */
+    /* INTERINTRA is the first optional motion mode. Frame-level overrides and
+     * WARP_DELTA are off for the entire sequence. */
     for (uint32_t mode = 0; mode < SVT_AV2_SEQ_MOTION_MODE_FLAGS; ++mode) {
-        if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) {
+        if ((status = seq_write_bit(bw, mode == 0u && cfg->enable_interintra)) != SVT_AV2_BW_OK) {
             return status;
         }
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_masked_compound */
+    if (cfg->enable_interintra && (status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK)
+        return status;
+    if ((status = seq_write_bit(bw, cfg->enable_masked_compound)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_ref_frame_mvs */
+    if ((status = seq_write_bit(bw, cfg->enable_ref_frame_mvs)) != SVT_AV2_BW_OK) {
         return status;
     }
-    /* enable_ref_frame_mvs == 0: reduced_ref_frame_mvs_mode is not written. */
+    if (cfg->enable_ref_frame_mvs &&
+        (status = seq_write_bit(bw, cfg->reduced_ref_frame_mvs_mode)) != SVT_AV2_BW_OK) {
+        return status;
+    }
     if ((status = seq_write_bits(bw, cfg->order_hint_bits-1u, 4u)) != SVT_AV2_BW_OK) { /* order_hint_bits_minus_1 */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_refmvbank */
+    if ((status = seq_write_bit(bw, cfg->enable_refmvbank)) != SVT_AV2_BW_OK) {
         return status;
     }
-    /* enable_drl_reorder: 1 bit; 1 => DRL_REORDER_DISABLED (what M1 uses). */
-    if ((status = seq_write_bit(bw, 1u)) != SVT_AV2_BW_OK) {
+    if ((status = seq_write_bit(bw, cfg->drl_reorder == 0u)) != SVT_AV2_BW_OK) {
         return status;
     }
+    if (cfg->drl_reorder && (status = seq_write_bit(bw, cfg->drl_reorder == 1u)) != SVT_AV2_BW_OK)
+        return status;
     if ((status = seq_write_bit(bw, cfg->low_delay_p != 0u)) != SVT_AV2_BW_OK) { /* explicit_ref_frame_map */
         return status;
     }
@@ -345,9 +384,8 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
     if ((status = seq_write_bits(bw, 0u, 3u)) != SVT_AV2_BW_OK) { /* long_term_frame_id_bits */
         return status;
     }
-    /* seq_max_drl_bits_minus_1 uses ns(MAX_MAX_DRL_BITS - MIN_MAX_DRL_BITS + 1)
-     * = ns(5) (AVM decodeframe.c:6067-6070, enums.h). The minimum value is 0. */
-    if ((status = svt_av2_bit_writer_write_ns(bw, SVT_AV2_SEQ_MAX_DRL_BITS_MINUS_1_N, 0u)) != SVT_AV2_BW_OK) {
+    if ((status = svt_av2_bit_writer_write_ns(bw, SVT_AV2_SEQ_MAX_DRL_BITS_MINUS_1_N,
+        cfg->max_drl_bits_minus_one)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* allow_frame_max_drl_bits */
@@ -360,7 +398,7 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* allow_frame_max_bvp_drl_bits */
         return status;
     }
-    if ((status = seq_write_bits(bw, 0u, 2u)) != SVT_AV2_BW_OK) { /* num_same_ref_compound */
+    if ((status = seq_write_bits(bw, cfg->num_same_ref_compound, 2u)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_tip */
@@ -370,10 +408,10 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_mv_traj */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_bawp */
+    if ((status = seq_write_bit(bw, cfg->enable_bawp)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_cwp */
+    if ((status = seq_write_bit(bw, cfg->enable_cwp)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_imp_msk_bld */
@@ -393,19 +431,19 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_bru */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_adaptive_mvd */
+    if ((status = seq_write_bit(bw, cfg->enable_adaptive_mvd)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_mvd_sign_derive */
+    if ((status = seq_write_bit(bw, cfg->enable_mvd_sign_derive)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_flex_mvres */
+    if ((status = seq_write_bit(bw, cfg->enable_flex_mvres)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_global_motion */
+    if ((status = seq_write_bit(bw, cfg->enable_global_motion)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_short_refresh_frame_flags */
+    if ((status = seq_write_bit(bw, cfg->enable_short_refresh)) != SVT_AV2_BW_OK) {
         return status;
     }
 
@@ -429,26 +467,27 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, cfg->enable_intra_ist)) != SVT_AV2_BW_OK) { /* enable_intra_ist */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_inter_ist */
+    if ((status = seq_write_bit(bw, cfg->enable_inter_ist)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, cfg->chroma_dct_only)) != SVT_AV2_BW_OK) { /* enable_chroma_dctonly */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_inter_ddt */
+    if ((status = seq_write_bit(bw, cfg->enable_inter_ddt)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* reduced_tx_part_set */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_cctx */
+    if ((status = seq_write_bit(bw, cfg->enable_cctx)) != SVT_AV2_BW_OK) {
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_tcq */
+    if ((status = seq_write_bit(bw, cfg->enable_frame_tcq)) != SVT_AV2_BW_OK) {
         return status;
     }
-    /* enable_tcq == 0: choose_tcq_per_frame is not written. */
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_parity_hiding */
+    if (cfg->enable_frame_tcq && (status = seq_write_bit(bw, 1u)) != SVT_AV2_BW_OK)
+        return status; /* choose_tcq_per_frame */
+    if ((status = seq_write_bit(bw, cfg->enable_parity_hiding)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, 1u)) != SVT_AV2_BW_OK) { /* enable_avg_cdf */
@@ -474,17 +513,19 @@ int svt_av2_sequence_header_write_multi(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* disable_loopfilters_across_tiles */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_cdef */
+    if ((status = seq_write_bit(bw, cfg->enable_cdef)) != SVT_AV2_BW_OK) {
         return status;
     }
     if ((status = seq_write_bit(bw, cfg->enable_gdf)) != SVT_AV2_BW_OK) return status;
     if (cfg->enable_gdf && (status = seq_write_bit(bw, 1u)) != SVT_AV2_BW_OK) return status;
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_restoration */
+    if ((status = seq_write_bit(bw, cfg->enable_pc_wiener)) != SVT_AV2_BW_OK) { /* enable_restoration */
         return status;
     }
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_ccso */
+    if (cfg->enable_pc_wiener && (status = seq_write_bits(bw, 2u, 3u)) != SVT_AV2_BW_OK) return status;
+    if ((status = seq_write_bit(bw, cfg->enable_ccso64)) != SVT_AV2_BW_OK) { /* enable_ccso */
         return status;
     }
+    if (cfg->enable_ccso64 && (status = seq_write_bit(bw, 1u)) != SVT_AV2_BW_OK) return status;
     /* Multi-frame branch: cdef_on_skip_txfm is moved from inferred to written.
      * always_on=0, disabled=0 => CDEF_ON_SKIP_TXFM_ADAPTIVE (M1's inferred
      * value), matching AVM decodeframe.c:6171-6218. */
@@ -528,6 +569,7 @@ int svt_av2_sequence_header_write(SvtAv2BitWriter* bw,
     if (status != SVT_AV2_BW_OK) {
         return status;
     }
+    if (cfg->enable_ref_frame_mvs) return SVT_AV2_BW_ERROR_UNSUPPORTED;
 
     /* --- sequence_header_obu() (spec 5.4.1) ------------------------------ */
     if ((status = svt_av2_bit_writer_write_uvlc(bw, cfg->seq_header_id)) != SVT_AV2_BW_OK) {
@@ -694,10 +736,7 @@ int svt_av2_sequence_header_write(SvtAv2BitWriter* bw,
     if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* disable_loopfilters_across_tiles */
         return status;
     }
-    /* Frozen single-picture value: KEY sequences keep enable_cdef = 0 so the
-     * historical still path is byte-identical. P-frame CDEF is signalled on the
-     * multi-frame writer only (see svt_av2_sequence_header_write_multi). */
-    if ((status = seq_write_bit(bw, 0u)) != SVT_AV2_BW_OK) { /* enable_cdef */
+    if ((status = seq_write_bit(bw, cfg->enable_cdef)) != SVT_AV2_BW_OK) { /* enable_cdef */
         return status;
     }
     if ((status = seq_write_bit(bw, cfg->enable_gdf)) != SVT_AV2_BW_OK) return status;

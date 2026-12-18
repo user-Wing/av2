@@ -15,6 +15,7 @@
  * coefficient is moved, copied or zero-filled in this file.
  */
 #include "transform_path.h"
+#include "block_geometry.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -53,8 +54,10 @@ static SvtAv2Error path_forward_type(void* user,
     /* T010 re-derives the quantizer for this block's own geometry; nothing is
      * cached, so a later change of block size cannot read a stale quantizer. */
     SvtAv2QuantParams params;
+    const int qm_level = (tx_type & ~SVT_AV2_TX_INTER_DDT_FLAG) >= SVT_AV2_TX_IDTX ? 0 :
+        plane && state->qm_uv_level ? state->qm_uv_level : state->qm_level;
     if (svt_av2_quant_params_init_matrix(&params, state->base_q_idx, block_w, block_h,
-            state->bit_depth, plane && state->qm_uv_level ? state->qm_uv_level : state->qm_level, state->uv_delta_q) !=
+            state->bit_depth, qm_level, state->uv_delta_q) !=
         SVT_AV2_QUANT_OK) {
         return SVT_AV2_ERROR_UNSUPPORTED;
     }

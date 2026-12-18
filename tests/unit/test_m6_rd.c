@@ -294,6 +294,20 @@ static void frame_test(uint32_t width, uint32_t height, uint32_t bd,
         SVT_TEST_CHECK_EQ_INT(picture_hash(&reference.committed), reference_hash);
         SVT_TEST_CHECK_EQ_INT(reference.frame_index, 0u);
     }
+    const char* aq = getenv("SVT_AV2_VIDEO_AQ");
+    if (inter && width == 128u && height == 128u && aq && !strcmp(aq, "temporal")) {
+        const uint16_t weights[] = {128u, 192u, 256u, 512u};
+        uint16_t qindex[4] = {0};
+        config.frame_header.sb_qindex = qindex;
+        config.sb_qindex = qindex;
+        config.sb_lambda_weights = weights;
+        SVT_TEST_CHECK_EQ_INT(svt_av2_rd_frame_encode(&source, &recon, &reference,
+            &config, &scratch, &output, &reversed), SVT_AV2_ERROR_NONE);
+        SVT_TEST_CHECK_EQ_INT(qindex[0], 88u);
+        SVT_TEST_CHECK_EQ_INT(qindex[1], 96u);
+        SVT_TEST_CHECK_EQ_INT(qindex[2], 100u);
+        SVT_TEST_CHECK_EQ_INT(qindex[3], 112u);
+    }
     free(saved_recon); free(saved_coeff); free(output.blocks); free(output.modes);
     free(output.qcoeff); free(output.decisions);
     svt_av2_reference_release(&reference); svt_av2_recon_pool_free(&scratch);
@@ -321,6 +335,8 @@ int main(int argc, char** argv) {
         frame_test(64u, 64u, 8u, SVT_AV2_CHROMA_420, 0, 3u, 0u, 1u, 0u, 0u, 0u);
         frame_test(136u, 72u, 10u, SVT_AV2_CHROMA_420, 0, 3u, 1u, 1u, 0u, 0u, 0u);
         frame_test(120u, 120u, 10u, SVT_AV2_CHROMA_444, 0, 3u, 1u, 1u, 0u, 0u, 0u);
+    } else if (strcmp(argv[1], "temporal-aq") == 0) {
+        frame_test(128u, 128u, 8u, SVT_AV2_CHROMA_420, 1, 1u, 0u, 0u, 0u, 0u, 0u);
     } else if (strcmp(argv[1], "mixed") == 0) {
         frame_test(64u, 64u, 8u, SVT_AV2_CHROMA_420, 0, 3u, 1u, 2u, 1u, 0u, 0u);
         frame_test(72u, 72u, 10u, SVT_AV2_CHROMA_420, 0, 3u, 1u, 2u, 0u, 0u, 0u);

@@ -217,6 +217,7 @@ static int encode_sequence_header_ex(uint32_t width, uint32_t height,
                                          uint32_t bit_depth, uint32_t chroma_format, uint32_t low_delay_p,
                                          uint32_t still_picture, uint32_t chroma_dct_only, uint32_t enable_cfl_intra, uint32_t enable_mrls, uint32_t enable_mhccp, uint32_t enable_ccso64, uint32_t enable_pc_wiener,
                                          uint32_t dual_ref, uint32_t enable_intra_ist, uint32_t enable_intra_edge_filter, uint32_t enable_ibp, uint32_t enable_cdef, uint32_t enable_gdf, int8_t uv_delta_q, uint32_t order_hint_bits,
+                                         const SvtAv2FrameHeaderConfig* video,
                                          uint8_t* out, size_t out_cap,
                                          size_t* out_size) {
     if (out == NULL || out_size == NULL) {
@@ -233,6 +234,28 @@ static int encode_sequence_header_ex(uint32_t width, uint32_t height,
     scfg.chroma_format = chroma_format;
     scfg.low_delay_p = low_delay_p;
     scfg.order_hint_bits = order_hint_bits;
+    if (video) {
+        scfg.max_drl_bits_minus_one = video->max_drl_bits_minus_one;
+        scfg.drl_reorder = video->drl_reorder;
+        scfg.enable_refmvbank = video->enable_refmvbank;
+        scfg.num_same_ref_compound = video->num_same_ref_compound;
+        scfg.enable_mvd_sign_derive = video->enable_mvd_sign_derive;
+        scfg.enable_bawp = video->video_bawp != 0u;
+        scfg.enable_parity_hiding = video->video_parity_hiding;
+        scfg.enable_frame_tcq = video->video_tcq;
+        scfg.enable_flex_mvres = video->flex_mv_precision != 0u;
+        scfg.enable_adaptive_mvd = video->video_amvd != 0u;
+        scfg.enable_cwp = video->video_cwp != 0u;
+        scfg.enable_masked_compound = video->video_masked_compound != 0u;
+        scfg.enable_ref_frame_mvs = video->enable_ref_frame_mvs;
+        scfg.reduced_ref_frame_mvs_mode = video->reduced_ref_frame_mvs_mode;
+        scfg.enable_cctx = video->video_cctx != 0u;
+        scfg.enable_interintra = video->video_interintra != 0u;
+        scfg.enable_inter_ist = video->video_inter_ist != 0u;
+        scfg.enable_inter_ddt = video->enable_inter_ddt;
+        scfg.enable_short_refresh = video->short_refresh;
+        scfg.enable_global_motion = video->enable_global_motion;
+    }
     scfg.pyramid_slots = dual_ref >= 3u ? dual_ref+1u : 0u;
     scfg.dual_ref = dual_ref != 0u;
     scfg.chroma_dct_only = chroma_dct_only;
@@ -311,7 +334,7 @@ int svt_av2_pack_still_columns(const SvtAv2FrameHeaderConfig* cfg, const SvtAv2C
     size_t prefix=0;
     int st=encode_sequence_header_ex(cfg->frame_width,cfg->frame_height,cfg->bit_depth,cfg->chroma_format,
         0u,1u,1u,svt_av2_frame_header_use_cfl(cfg),cfg->enable_mrls,cfg->enable_mhccp,0u,cfg->enable_pc_wiener,0u,
-        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,0u,cfg->enable_gdf,cfg->uv_delta_q,8u,
+        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,0u,cfg->enable_gdf,cfg->uv_delta_q,8u,NULL,
         out,capacity,&prefix);
     if (st) return st;
     uint8_t* payload=(uint8_t*)malloc(capacity-prefix);
@@ -342,7 +365,7 @@ int svt_av2_pack_still_columns(const SvtAv2FrameHeaderConfig* cfg, const SvtAv2C
 
 int svt_av2_encode_sequence_header_multi(uint32_t width, uint32_t height,
     uint8_t* out, size_t out_cap, size_t* out_size) {
-    return encode_sequence_header_ex(width, height, 8u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 8u, out, out_cap, out_size);
+    return encode_sequence_header_ex(width, height, 8u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 8u, NULL, out, out_cap, out_size);
 }
 
 int svt_av2_encode_keyframe_64x64_multi(const uint8_t* y, size_t y_stride,
@@ -411,8 +434,13 @@ static int emit_frame_packet(const SvtAv2FrameHeaderConfig* cfg, uint32_t frame_
         st = encode_sequence_header_ex(cfg->frame_width, cfg->frame_height, cfg->bit_depth,
             cfg->chroma_format, low_delay_p, !cfg->multi_frame, cfg->m5_intra_modes >= 2u,
             svt_av2_frame_header_use_cfl(cfg), cfg->enable_mrls, cfg->enable_mhccp,
-            cfg->ccso64 != NULL, cfg->enable_pc_wiener, cfg->pyramid_slots ? cfg->pyramid_slots-1u : cfg->dual_ref, cfg->enable_intra_ist,
-            cfg->enable_intra_edge_filter, cfg->enable_ibp, cfg->cdef_primary != 0u, cfg->enable_gdf, cfg->uv_delta_q, cfg->order_hint_bits, out, out_cap, &prefix);
+            cfg->multi_frame ? cfg->video_ccso : cfg->ccso64 != NULL,
+            cfg->multi_frame ? cfg->video_restoration : cfg->enable_pc_wiener,
+            cfg->pyramid_slots ? cfg->pyramid_slots-1u : cfg->dual_ref, cfg->enable_intra_ist,
+            cfg->enable_intra_edge_filter, cfg->enable_ibp,
+            cfg->multi_frame ? cfg->enable_cdef : cfg->cdef_primary != 0u,
+            cfg->enable_gdf, cfg->uv_delta_q, cfg->order_hint_bits, cfg,
+            out, out_cap, &prefix);
     } else if (cfg->paired_role != SVT_AV2_ONLY_MIDPOINT && cfg->paired_role != SVT_AV2_FIRST_MIDPOINT &&
                cfg->paired_role != SVT_AV2_HIDDEN_MIDPOINT) {
         SvtAv2BitWriter delimiter;
@@ -752,7 +780,7 @@ int svt_av2_ccso64_header_size(const SvtAv2FrameHeaderConfig* cfg,SvtAv2Ccso64He
     int st=encode_sequence_header_ex(cfg->frame_width,cfg->frame_height,cfg->bit_depth,
         cfg->chroma_format,0u,1u,cfg->m5_intra_modes>=2u,cfg->m5_intra_modes==4u,
         cfg->enable_mrls,cfg->enable_mhccp,cfg->ccso64!=NULL,cfg->enable_pc_wiener,0u,
-        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,cfg->cdef_primary!=0u,cfg->enable_gdf,cfg->uv_delta_q,8u,data,sizeof(data),&prefix);
+        cfg->enable_intra_ist,cfg->enable_intra_edge_filter,cfg->enable_ibp,cfg->cdef_primary!=0u,cfg->enable_gdf,cfg->uv_delta_q,8u,NULL,data,sizeof(data),&prefix);
     SvtAv2BitWriter bw;svt_av2_bit_writer_init(&bw,data,sizeof(data));
     if (st==0) st=svt_av2_bit_writer_write_bit(&bw,1u);
     if (st==0) st=svt_av2_frame_header_write(&bw,cfg);

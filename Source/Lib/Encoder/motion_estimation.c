@@ -171,8 +171,8 @@ void svt_av2_motion_downsample4(const SvtAv2FrameBuffer* frame,uint16_t* quarter
 
 void svt_av2_motion_hme(const SvtAv2FrameBuffer* source,const SvtAv2FrameBuffer* reference,
     const uint16_t* quarter_source,const uint16_t* quarter_ref,const SvtAv2BlockView* block,
-    int radius, SvtAv2MotionSearchResult* result) {
-    if (result->sad < (uint64_t)block->w*block->h*(2u<<(source->bit_depth-8u))) return;
+    int radius, uint32_t min_sad_8bit, SvtAv2MotionSearchResult* result) {
+    if (result->sad < (uint64_t)block->w*block->h*(min_sad_8bit<<(source->bit_depth-8u))) return;
     const uint32_t w=source->visible_width/4u,h=source->visible_height/4u;
     const int bx=(int)block->x/4,by=(int)block->y/4;
     uint64_t best=UINT64_MAX;
@@ -233,15 +233,17 @@ void svt_av2_motion_temporal(const SvtAv2FrameBuffer* source, const SvtAv2FrameB
 }
 
 void svt_av2_motion_extend(const SvtAv2FrameBuffer* source, const SvtAv2FrameBuffer* reference,
-    const SvtAv2BlockView* block, SvtAv2MotionSearchResult* result) {
-    if (result->sad < (uint64_t)block->w * block->h * (3u << (source->bit_depth - 8u))) return;
+    const SvtAv2BlockView* block, int radius, SvtAv2MotionSearchResult* result) {
+    const int max_radius = SVT_AV2_MIN(16, radius);
+    if (max_radius <= SVT_AV2_ME_SEARCH_RADIUS ||
+        result->sad < (uint64_t)block->w * block->h * (3u << (source->bit_depth - 8u))) return;
     for (int step = 4; step; step /= 2) {
         const SvtAv2MotionVector center = step == 4 ? (SvtAv2MotionVector){0, 0} : result->mv;
-        const int radius = step == 4 ? 16 : step;
-        for (int dy = -radius; dy <= radius; dy += step) for (int dx = -radius; dx <= radius; dx += step) {
+        const int window = step == 4 ? max_radius / step * step : step;
+        for (int dy = -window; dy <= window; dy += step) for (int dx = -window; dx <= window; dx += step) {
             const SvtAv2MotionVector mv = {center.mv_x + dx, center.mv_y + dy};
             if ((magnitude(mv.mv_x) <= 8 && magnitude(mv.mv_y) <= 8) ||
-                magnitude(mv.mv_x) > 16 || magnitude(mv.mv_y) > 16) continue;
+                magnitude(mv.mv_x) > max_radius || magnitude(mv.mv_y) > max_radius) continue;
             const uint64_t sad = candidate_sad(source, reference, block, mv, result->sad);
             ++result->candidates;
             if (sad < result->sad || (sad == result->sad && preferred(mv, result->mv))) {

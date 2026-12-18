@@ -277,7 +277,7 @@ static SvtAv2Error encode_still_columns(SvtAv2EncoderContext* c,uint32_t qindex,
     }
     const char* gdf_search=getenv("SVT_AV2_GDF_SEARCH");
     if (!err && header.gdf_code && gdf_search && !strcmp(gdf_search,"sampled")) {
-        err=svt_av2_gdf_select(&c->recon,&c->frame_source,guide,qindex,0u,&header.gdf_code);
+        err=svt_av2_gdf_select(&c->recon,&c->frame_source,guide,NULL,qindex,0u,&header.gdf_code);
         header.enable_gdf=header.gdf_code!=0;
     }
     if (!err && header.gdf_code)

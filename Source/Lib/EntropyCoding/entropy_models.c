@@ -40,13 +40,18 @@ int svt_av2_entropy_encode_model(SvtAv2EntropyEncoder* enc, uint32_t model,
     if (model >= SVT_AV2_MODEL_COUNT ||
         nsyms != svt_av2_model_nsyms[model] || symbol >= nsyms)
         return SVT_AV2_ENTROPY_ERROR_RANGE;
-    uint16_t* state = enc->models->cdf[model];
+    uint16_t* working = enc->models->cdf[model];
+    const uint16_t* state = working;
     if (enc->trial) {
         uint32_t* word = &enc->trial->loaded[model / 32u];
         const uint32_t bit = UINT32_C(1) << (model % 32u);
         if (!(*word & bit)) {
-            memcpy(state, enc->trial->base->cdf[model], sizeof(enc->models->cdf[model]));
-            *word |= bit;
+            state = enc->trial->base->cdf[model];
+            if (enc->rate_only != SVT_AV2_ENTROPY_READONLY_RATE) {
+                memcpy(working, state, sizeof(enc->models->cdf[model]));
+                *word |= bit;
+                state = working;
+            }
         }
     }
     uint16_t forward[7];
@@ -65,12 +70,26 @@ int svt_av2_entropy_encode_model(SvtAv2EntropyEncoder* enc, uint32_t model,
         if (st != 0) return st;
         st = svt_av2_entropy_probability_cost_q12(probability, &cost);
         if (st != 0) return st;
-        st = svt_av2_entropy_model_update(state, nsyms, symbol);
-        if (st != 0) return st;
+        if (enc->rate_only != SVT_AV2_ENTROPY_READONLY_RATE) {
+            st = svt_av2_entropy_model_update(working, nsyms, symbol);
+            if (st != 0) return st;
+        }
         enc->rate_q12 += cost;
         ++enc->rate_symbols;
         return 0;
     }
     const int st = svt_av2_entropy_encode_symbol(enc, forward, nsyms, symbol);
-    return st != 0 ? st : svt_av2_entropy_model_update(state, nsyms, symbol);
+    return st != 0 ? st : svt_av2_entropy_model_update(working, nsyms, symbol);
+}
+
+int svt_av2_entropy_encode_default_model(SvtAv2EntropyEncoder* enc, uint32_t qctx,
+    uint32_t model, uint32_t nsyms, uint32_t symbol) {
+    if (enc == NULL) return SVT_AV2_ENTROPY_ERROR_NULL;
+    if (qctx > 3u || model >= SVT_AV2_MODEL_COUNT || nsyms != svt_av2_model_nsyms[model])
+        return SVT_AV2_ENTROPY_ERROR_RANGE;
+    if (enc->models) return svt_av2_entropy_encode_model(enc, model, NULL, nsyms, symbol);
+    uint16_t forward[7];
+    for (uint32_t i = 0u; i + 1u < nsyms; ++i)
+        forward[i] = (uint16_t)(32768u - svt_av2_model_defaults[qctx][model][i]);
+    return svt_av2_entropy_encode_symbol(enc, forward, nsyms, symbol);
 }

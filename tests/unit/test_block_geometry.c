@@ -898,7 +898,30 @@ static void test_rect16_geometry(void) {
     }
 }
 
+static void test_bottom_unsplit_plan(void) {
+    SvtAv2FrameGeometry geometry;
+    const uint16_t plans[] = {0u, SVT_AV2_BOTTOM_UNSPLIT_PLAN};
+    VisitLog log = {0};
+    log.abort_after = -1;
+    SVT_TEST_CHECK_EQ_INT(svt_av2_frame_geometry_init(&geometry, 128u, 56u, 64u), SVT_AV2_ERROR_NONE);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_partition_traverse_sb_plan(&geometry, 1u, plans, 2u,
+        record_block, &log), SVT_AV2_ERROR_NONE);
+    SVT_TEST_CHECK_EQ_INT(log.count, 1u);
+    SVT_TEST_CHECK_EQ_INT(log.records[0].x, 64u);
+    SVT_TEST_CHECK_EQ_INT(log.records[0].y, 0u);
+    SVT_TEST_CHECK_EQ_INT(log.records[0].w, 64u);
+    SVT_TEST_CHECK_EQ_INT(log.records[0].h, 64u);
+
+    SVT_TEST_CHECK_EQ_INT(svt_av2_frame_geometry_init(&geometry, 128u, 32u, 64u), SVT_AV2_ERROR_NONE);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_partition_plan_validate(&geometry, plans, 2u), SVT_AV2_ERROR_INVALID_PARAMETER);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_frame_geometry_init(&geometry, 128u, 64u, 64u), SVT_AV2_ERROR_NONE);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_partition_plan_validate(&geometry, plans, 2u), SVT_AV2_ERROR_INVALID_PARAMETER);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_frame_geometry_init(&geometry, 120u, 56u, 64u), SVT_AV2_ERROR_NONE);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_partition_plan_validate(&geometry, plans, 2u), SVT_AV2_ERROR_INVALID_PARAMETER);
+}
+
 int main(void) {
+    test_bottom_unsplit_plan();
     test_rect16_geometry();
     test_half_rect_geometry();
     test_mixed_rect32_geometry();

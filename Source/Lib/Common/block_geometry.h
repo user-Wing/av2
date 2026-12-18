@@ -47,6 +47,14 @@
  * luma block would collapse two source columns onto one chroma column. */
 #define SVT_AV2_MIN_CODING_BLOCK_SIZE 8u
 
+#define SVT_AV2_TX_IDTX 9u
+#define SVT_AV2_TX_V_DCT 10u
+#define SVT_AV2_TX_H_DCT 11u
+#define SVT_AV2_TX_V_ADST 12u
+#define SVT_AV2_TX_H_ADST 13u
+#define SVT_AV2_TX_V_FLIPADST 14u
+#define SVT_AV2_TX_H_FLIPADST 15u
+
 typedef enum SvtAv2PartitionType {
     SVT_AV2_PARTITION_NONE = 0, /* the area is one coding block */
     SVT_AV2_PARTITION_SPLIT,    /* four square sub-blocks */
@@ -254,7 +262,7 @@ SvtAv2Error svt_av2_partition_select_quads(const SvtAv2FrameBuffer* source,
  * have implicit NONE. They do not add shapes to the base7 helper.
  * Codes using only old shapes or uniform thin shapes must use their old IDs.
  * The all-zero codes 93/174 are aliases of uniform plans 1/2.
- * Partial SBs must be 0. Invalid plans are rejected
+ * Partial bottom SBs may also use SVT_AV2_BOTTOM_RECT_PLAN. Invalid plans are rejected
  * before traversal callbacks. Both frame cores and the writer use this helper. */
 /* Four base7 quadrant shape digits in0..2400 -> canonical plan; invalid
  * code returns UINT16_MAX. Existing selectors retain their own frozen mapping. */
@@ -280,6 +288,10 @@ static inline int svt_av2_partition_is_half_rect(uint16_t plan) {
 static inline int svt_av2_partition_is_rect16(uint16_t plan) {
     return plan >= SVT_AV2_RECT16_BASE && plan < SVT_AV2_RECT16_BASE + SVT_AV2_RECT16_COUNT;
 }
+/* Keep fully visible 2:1 top/bottom leaves in a bottom-edge SB. */
+#define SVT_AV2_BOTTOM_RECT_PLAN (SVT_AV2_RECT16_BASE + SVT_AV2_RECT16_COUNT)
+#define SVT_AV2_BOTTOM_STRIP_PLAN (SVT_AV2_BOTTOM_RECT_PLAN + 1u)
+#define SVT_AV2_BOTTOM_UNSPLIT_PLAN (SVT_AV2_BOTTOM_STRIP_PLAN + 1u)
 SvtAv2Error svt_av2_partition_plan_validate(const SvtAv2FrameGeometry* geometry,
     const uint16_t* decisions, size_t count);
 /* Validate just the changed entry of an already-valid private plan. */

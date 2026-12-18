@@ -131,6 +131,7 @@ uint32_t svt_av2_coeff_coeff_count(SvtAv2TxSize tx_size);
  * default_scan_4x4/8x8/16x16/32x32 tables. */
 /* Read-only order for the calling thread, valid for its lifetime. */
 const uint16_t* svt_av2_coeff_scan_view(SvtAv2TxSize tx_size);
+const uint16_t* svt_av2_coeff_scan_for_type(SvtAv2TxSize tx_size, uint32_t tx_type);
 size_t svt_av2_coeff_scan_dct_dct(SvtAv2TxSize tx_size, uint16_t* scan);
 
 /* --- EOB / last position --------------------------------------------------- */
@@ -193,6 +194,18 @@ int svt_av2_coeff_write_block_transform_ist(SvtAv2EntropyEncoder* enc,
     SvtAv2CoeffNeighbours* nb, uint32_t q_ctx, uint32_t is_inter,
     uint32_t reduced_tx_set, uint32_t tx_type, uint32_t intra_mode,
     uint32_t enable_ist, uint32_t ist);
+int svt_av2_coeff_write_block_tools(SvtAv2EntropyEncoder* enc,
+    const SvtAv2CoeffPlaneInfo* pi, uint8_t eob_u_nonzero, const int32_t* qcoeff,
+    SvtAv2CoeffNeighbours* nb, uint32_t q_ctx, uint32_t is_inter,
+    uint32_t reduced_tx_set, uint32_t tx_type, uint32_t intra_mode,
+    uint32_t enable_ist, uint32_t ist, uint32_t allow_parity_hiding, uint32_t use_tcq,
+    uint32_t cctx_enabled, uint32_t cctx_type);
+/* DC parity inferred from the AC levels, or -1 below the four-AC threshold. */
+int svt_av2_coeff_hidden_parity(const int32_t* qcoeff, const uint16_t* scan, uint32_t eob);
+static inline uint32_t svt_av2_tcq_next_state(uint32_t state, uint32_t level) {
+    static const uint8_t next[8][2] = {{0,4},{4,0},{1,5},{5,1},{6,2},{2,6},{7,3},{3,7}};
+    return next[state][level & 1u];
+}
 
 /* --- block writer ---------------------------------------------------------- */
 

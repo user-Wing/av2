@@ -38,6 +38,21 @@ endforeach()
 
 unset(SVT_AV2_T001_UNIT_TESTS)
 
+add_executable(test_temporal_mvp "unit/test_temporal_mvp.c")
+target_link_libraries(test_temporal_mvp PRIVATE svt_av2_temporal_mvp)
+svt_av2_set_target_flags(test_temporal_mvp)
+add_test(NAME test_temporal_mvp COMMAND test_temporal_mvp)
+
+add_executable(test_temporal_mvp_syntax "unit/test_temporal_mvp_syntax.c")
+target_link_libraries(test_temporal_mvp_syntax PRIVATE svt_av2_entropy)
+svt_av2_set_target_flags(test_temporal_mvp_syntax)
+add_test(NAME test_temporal_mvp_syntax COMMAND test_temporal_mvp_syntax)
+
+add_executable(test_motion_two_ref_mvp "unit/test_motion_two_ref_mvp.c")
+target_link_libraries(test_motion_two_ref_mvp PRIVATE svt_av2_entropy)
+svt_av2_set_target_flags(test_motion_two_ref_mvp)
+add_test(NAME test_motion_two_ref_mvp COMMAND test_motion_two_ref_mvp)
+
 foreach(_test test_root_asym test_flip_primary_tx test_thin64_domains test_intra_thin64 test_intra_thin64_combo test_intra_mixedthin test_intra_mixedthin_combo test_intra_thinrect_uv test_thinrect_domains test_intra_thinrect_combo test_intra_thinrect test_mhccp_fault test_mhccp_boundaries test_mhccp_rd test_intra_mhccp test_mixed8_rd test_intra_mixed8 test_intra_fine16 test_intra_fine16_pair test_classic_cfl_rd test_intra_classic_cfl test_intra_large_mrl test_smallrect_primary_tx test_tree_wide test_intra_lambda test_intra_longrect_angles test_intra_mixed32 test_mixed32_rd test_intra_longrect_cfl test_mrl_rect_rd test_intra_mrl_rect test_tree_finalists test_mrl_axes test_mrl_rd test_intra_mrl test_full_primary_tx test_intra_angles_uv64 test_intra_angles test_primary_tx test_i1_modes test_intra_rect_angles test_intra_rect test_intra_longrect test_intra_cfl test_m6_rd test_m6_rate test_m6_coeff test_m6_motion test_m6_wide test_m7_entropy test_adaptive_rd)
     add_executable(${_test} "unit/${_test}.c")
     target_link_libraries(${_test} PRIVATE svt_av2_encoder_core svt_av2_bitstream)
@@ -65,6 +80,9 @@ endif()
 
 # Mixed 8x8 tree reversal and fault recovery rebuild every candidate SB.
 set_tests_properties(test_m6_rd PROPERTIES TIMEOUT 600)
+add_test(NAME test_m6_rd_temporal_aq COMMAND test_m6_rd temporal-aq)
+set_tests_properties(test_m6_rd_temporal_aq PROPERTIES
+    ENVIRONMENT "SVT_AV2_VIDEO_AQ=temporal" TIMEOUT 600 FAIL_REGULAR_EXPRESSION "FAIL ")
 
 # Keep independent tool audits in separate processes; a long combined test
 # obscures which rollback/reversal domain failed and unnecessarily serializes CI.

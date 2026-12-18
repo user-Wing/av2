@@ -145,6 +145,13 @@ add_subdirectory(Source/Lib/Encoder)
 # T003 owns Source/Lib/Bitstream (bit_writer/obu_writer, plus sequence_header
 # contributed by T004). Registered here by 00 during M1 integration.
 add_subdirectory(Source/Lib/Bitstream)
+# TMVP is shared by Codec (DPB snapshots) and EntropyCoding (MVP lookup).
+# Keep it below both so the syntax coder never depends on the frame encoder.
+add_library(svt_av2_temporal_mvp STATIC Source/Lib/Encoder/temporal_mvp.c)
+target_include_directories(svt_av2_temporal_mvp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Source/Lib/Encoder")
+svt_av2_set_target_flags(svt_av2_temporal_mvp)
+svt_av2_enable_pic(svt_av2_temporal_mvp)
+
 # T005 owns Source/Lib/EntropyCoding (AV2 symbol/range encoder). Registered by
 # 00 during M1 integration; must precede Codec now that the encoder link uses it.
 add_subdirectory(Source/Lib/EntropyCoding)

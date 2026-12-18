@@ -56,6 +56,7 @@
 
 #include "bit_writer.h"
 #include "ccso64.h"
+#include "../Common/global_motion.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,6 +80,8 @@ enum {
     SVT_AV2_HIDDEN_MIDPOINT,
     SVT_AV2_HIDDEN_BRANCH /* Bidirectional hidden frame opening a temporal unit. */
 };
+
+struct TemporalMvpField;
 
 typedef struct SvtAv2FrameHeaderConfig {
     /* Frame dimensions (informational for M1; the decoder derives them from
@@ -104,6 +107,27 @@ typedef struct SvtAv2FrameHeaderConfig {
     uint32_t multi_frame;
     uint32_t paired_role; /* Zero for normal display order, otherwise one of the anchor/midpoint roles above. */
     uint32_t order_hint, order_hint_bits; /* local display order, ignored for still pictures */
+    uint32_t enable_global_motion;
+    SvtAv2GlobalMotion global_motion[2];
+    uint32_t max_drl_bits_minus_one; /* Sequence setting carried to the tile writer. */
+    uint32_t drl_reorder; /* 0=disabled, 1=constraint, 2=always. */
+    uint32_t enable_refmvbank;
+    uint32_t num_same_ref_compound;
+    uint32_t enable_mvd_sign_derive;
+    uint32_t enable_inter_ddt;
+    uint32_t disable_inter_screen;
+    uint32_t video_bawp; /* 1=signal, 2=implicit, 3/4=explicit scale, 5=chroma, 6=all. */
+    uint32_t video_parity_hiding, allow_parity_hiding;
+    uint32_t video_tcq, use_tcq;
+    uint32_t flex_mv_precision; /* 1=signal maximum precision, 2=also try integer-pel. */
+    uint32_t video_cwp; /* 1=signal equal, 2=search all, 3..6=try one signaled weight. */
+    uint32_t video_inter_ist; /* 1=signal identity, 2=search all, 3..5=try one kernel. */
+    uint32_t short_refresh;
+    uint32_t video_masked_compound; /* 1=signal, 2=DIFFWTD_38, 3=inverse, 4=search both. */
+    uint32_t video_cctx; /* 1=signal, 2=search all, 3..8=try one rotation. */
+    uint32_t video_interintra; /* 1=signal, 2=search all, 3..6=try DC, V, H or SMOOTH. */
+    uint32_t video_amvd; /* 1=signal, 2=eligible single-axis differences, 3=entropy cost selection. */
+    uint32_t tx_part_select; /* P frames may select a transform partition per coding block. */
     uint32_t reduced_tx_set; /* M2=2 forces DCT_DCT; M1 regression=0 */
     uint32_t inter_frame;               /* OBU_REGULAR_TILE_GROUP with one logical reference. */
     uint32_t bit_depth;
@@ -122,21 +146,24 @@ typedef struct SvtAv2FrameHeaderConfig {
     uint32_t enable_intra_edge_filter; /* Sequence bit, still prediction tool. */
     uint32_t enable_mhccp; /* Optional filter0 multi-parameter chroma-from-luma syntax. */
     const SvtAv2Ccso64Plan* ccso64; /* Borrowed immutable 64-unit plan; NULL is oldoff. */
-    uint32_t cdef_primary;
+    uint32_t enable_cdef, cdef_primary; /* Video sequence capability and frame strength. */
+    uint32_t video_ccso;
     const uint8_t* gdf_flags; /* Optional one flag per 64x64 superblock within this tile. */
     uint32_t enable_gdf, gdf_code; /* 1..16 = frame-wide KEY model/scale, zero = bypass. */
-    uint32_t enable_pc_wiener;
+    uint32_t video_restoration, enable_pc_wiener;
     uint32_t pc_wiener_unit; /* Zero uses the original 256-pixel units. */
     uint64_t pc_wiener_none_mask[SVT_AV2_PC_WIENER_MASK_WORDS];
     uint32_t deblock_y; /* bit0 vertical, bit1 horizontal. UV off. */
     int32_t deblock_delta; /* vertical, df_par_bits=2: -2..1, scale 8. */
     int32_t deblock_delta_h; /* horizontal, inherits V when not signaled. */
     uint32_t mv_half; /* MV precision: 0=integer, 1=half, 2=quarter; P only. */
-    uint32_t wide_motion; /* Encoder search domain. The MV syntax is unchanged. */
+    uint32_t wide_motion; /* Search extent in Q3, or historical selectors 0..2. */
+    uint32_t switchable_filter;
+    uint32_t skip_mode; /* Experimental zero-MV syntax in the supported P-frame domain. */
+    uint32_t camera_skip; /* Encoder-only paired 64x64 DRL0 candidate. */
     uint32_t regular_filter; /* Override fixed SHARP with EIGHTTAP_REGULAR in quarter-pel P. */
     uint32_t sharp_filter; /* 1: fixed MULTITAP_SHARP in fractional P. */
     uint32_t retain_reference; /* Single-slot P only: 1 leaves the slot intact. */
-    uint32_t skip_mode_enabled; /* M6.13: frame-level skip_mode_flag (inter only). */
     uint32_t dual_ref; /* 1: two physical DPB slots, as signaled by the sequence. */
     uint32_t refresh_mask; /* Dual P only: bit n refreshes slot n. KEY infers both. */
     uint32_t pyramid_slots, secondary_slot, compound_average;
@@ -147,10 +174,16 @@ typedef struct SvtAv2FrameHeaderConfig {
     /* Non-NULL enables explicit logical primary rank 0 on adaptive P. The
      * bank is the immutable, already-decayed end context of that reference. */
     const struct SvtAv2EntropyModels* primary_models;
+    uint32_t primary_model_rank;
+    uint32_t enable_ref_frame_mvs; /* Copy the sequence capability into every frame config. */
+    uint32_t reduced_ref_frame_mvs_mode; /* Sequence setting; not coded in the frame header. */
+    uint32_t allow_ref_frame_mvs; /* Signaled on inter when the sequence enables TMVP. */
+    const struct TemporalMvpField* temporal_mvp; /* Optional borrowed tile predictor state, not coded. */
 } SvtAv2FrameHeaderConfig;
 
 static inline unsigned svt_av2_frame_max_ref_distance(const SvtAv2FrameHeaderConfig* cfg) {
     return cfg->pyramid_slots>=5u && cfg->paired_role>=SVT_AV2_ONLY_MIDPOINT ? 32u :
+        cfg->pyramid_slots==5u && cfg->paired_role==SVT_AV2_HIDDEN_ANCHOR ? 31u :
         cfg->pyramid_slots==6u ? 16u : 8u;
 }
 

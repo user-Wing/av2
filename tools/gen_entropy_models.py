@@ -165,10 +165,114 @@ def generate(avm, dest, evidence):
         families.append((key, name, [entries] * 4))
     path = (6, 0, 8)
     families.append(('MV_QUARTER_BIT8', 'default_nmv_context', [[(path, *nmv[path])]] * 4))
-    # M6.13: skip_mode cdfs, appended LAST so every existing model id keeps its
-    # numeric value (inserting into MODE would shift 20+ ids).
-    _skip_mode = list(rows(initializer(tables["modes"], "default_skip_mode_cdfs")))
-    families.append(("SKIP_MODE", "default_skip_mode_cdfs", [_skip_mode] * 4))
+    name = 'default_switchable_interp_cdf'
+    entries = list(rows(initializer(tables['modes'], name)))
+    assert len(entries) == 8 and all(entry[1] == 3 for entry in entries)
+    families.append(('INTER_FILTER', name, [entries] * 4))
+    for key, name, count in [('SKIP_MODE', 'default_skip_mode_cdfs', 3),
+                             ('SKIP_DRL', 'default_skip_drl_cdf', 1)]:
+        entries = list(rows(initializer(tables['modes'], name)))[:count]
+        assert len(entries) == count and all(entry[1] == 2 for entry in entries)
+        families.append((key, name, [entries] * 4))
+    name = 'default_pc_wiener_restore_cdf'
+    entries = list(rows(initializer(tables['modes'], name)))
+    assert len(entries) == 1 and entries[0][1] == 2
+    families.append(('PC_WIENER', name, [entries] * 4))
+    name = 'default_ccso_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][0] != 0]
+    assert len(entries) == 8 and all(entry[1] == 2 for entry in entries)
+    families.append(('VIDEO_CCSO', name, [entries] * 4))
+    name = 'default_drl_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][0] == 1]
+    assert len(entries) == 5 and all(entry[1] == 2 for entry in entries)
+    families.append(('DRL_SECOND', name, [entries] * 4))
+    name = 'av2_default_coeff_base_ph_cdfs'
+    entries = list(rows(initializer(tables['coeffs'], name)))
+    groups = [[e for e in entries if e[0][0] == q] for q in range(4)]
+    assert all(len(g) == 5 and all(e[1] == 4 for e in g) for g in groups)
+    families.append(('BASE_PARITY', name, groups))
+    name = 'default_pb_mv_most_probable_precision_cdf'
+    entries = list(rows(initializer(tables['modes'], name)))
+    assert len(entries) == 3 and all(e[1] == 2 for e in entries)
+    families.append(('PB_MV_MPP', name, [entries] * 4))
+    name = 'default_pb_mv_precision_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][1] == 1]
+    assert len(entries) == 2 and all(e[1] == 3 for e in entries)
+    families.append(('PB_MV_DOWN', name, [entries] * 4))
+    name = 'default_cwp_idx_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][0] == 0]
+    assert len(entries) == 4 and all(e[1] == 2 for e in entries)
+    families.append(('CWP_INDEX', name, [entries] * 4))
+    name = 'default_stx_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][0] == 1]
+    assert len(entries) == 5 and all(e[1] == 4 for e in entries)
+    families.append(('INTER_IST', name, [entries] * 4))
+    for key, name, count in [('COMP_MASK_GROUP', 'default_comp_group_idx_cdfs', 12),
+                             ('COMP_MASK_TYPE', 'default_compound_type_cdf', 1)]:
+        entries = list(rows(initializer(tables['modes'], name)))
+        assert len(entries) == count and all(entry[1] == 2 for entry in entries)
+        families.append((key, name, [entries] * 4))
+    name = 'default_cctx_type_cdf'
+    entries = list(rows(initializer(tables['modes'], name)))
+    assert len(entries) == 1 and entries[0][1] == 7
+    families.append(('CCTX_TYPE', name, [entries] * 4))
+    name = 'default_drl_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][0] == 2]
+    assert len(entries) == 5 and all(entry[1] == 2 for entry in entries)
+    families.append(('DRL_THIRD', name, [entries] * 4))
+    for key, name, count, n in [('INTERINTRA_USE', 'default_interintra_cdf', 4, 2),
+                                ('INTERINTRA_PRED', 'default_interintra_mode_cdf', 4, 4),
+                                ('INTERINTRA_WEDGE', 'default_wedge_interintra_cdf', 1, 2)]:
+        entries = list(rows(initializer(tables['modes'], name)))
+        assert len(entries) == count and all(entry[1] == n for entry in entries)
+        families.append((key, name, [entries] * 4))
+    name = 'default_amvd_mode_cdf'
+    entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][0] in (0, 4)]
+    assert len(entries) == 6 and all(entry[1] == 2 for entry in entries)
+    families.append(('AMVD_MODE', name, [entries] * 4))
+    for key, paths in [('AMVD_JOINT', [(9,)]), ('AMVD_MAG', [(10, 0, 0), (10, 1, 0)])]:
+        entries = [(path, *nmv[path]) for path in paths]
+        families.append((key, 'default_nmv_context', [entries] * 4))
+    name = 'default_txfm_do_partition_cdf'
+    entries = [entry for entry in rows(initializer(tables['modes'], name)) if entry[0][0] == 0]
+    assert len(entries) == 18 and all(entry[1] == 2 for entry in entries)
+    families.append(('TX_PART_DO', name, [entries] * 4))
+    name = 'default_txfm_4way_partition_type_cdf'
+    entries = [entry for entry in rows(initializer(tables['modes'], name)) if entry[0] == (0, 1, 6)]
+    assert len(entries) == 1 and entries[0][1] == 7
+    families.append(('TX_PART_32', name, [entries] * 4))
+    for key, name, count in [('BAWP', 'default_bawp_cdf', 2),
+                             ('BAWP_EXPLICIT', 'default_explicit_bawp_cdf', 3),
+                             ('BAWP_SCALE', 'default_explicit_bawp_scale_cdf', 1)]:
+        entries = list(rows(initializer(tables['modes'], name)))
+        assert len(entries) == count and all(entry[1] == 2 for entry in entries)
+        families.append((key, name, [entries] * 4))
+    for key, name, count, symbols in [
+        ('INTER_TX_SET', 'default_inter_tx_type_set_cdf', 24, 2),
+        ('INTER_TX_INDEX', 'default_inter_tx_type_idx_cdf', 6, 8),
+        ('INTER_TX_OFFSET8', 'default_inter_tx_type_offset_1_cdf', 3, 8),
+        ('INTER_TX_OFFSET4', 'default_inter_tx_type_offset_2_cdf', 3, 4),
+    ]:
+        entries = list(rows(initializer(tables['modes'], name)))
+        assert len(entries) == count and all(entry[1] == symbols for entry in entries)
+        families.append((key, name, [entries] * 4))
+    for key, name, tail, count, symbols in [
+        ('COMP_REF0', 'default_comp_ref0_cdf', (0,), 3, 2),
+        ('COMP_REF1_SAME_SIDE', 'default_comp_ref1_cdf', (0, 0), 3, 2),
+        ('COMP_SAME_MODE', 'default_inter_compound_mode_same_refs_cdf', (), 5, 4),
+    ]:
+        entries = [e for e in rows(initializer(tables['modes'], name)) if e[0][1:] == tail]
+        assert len(entries) == count and all(entry[1] == symbols for entry in entries)
+        families.append((key, name, [entries] * 4))
+    for key, name, count, symbols in [
+        ('WEDGE_QUAD', 'default_wedge_quad_cdf', 1, 4),
+        ('WEDGE_ANGLE', 'default_wedge_angle_cdf', 4, 5),
+        ('WEDGE_DIST', 'default_wedge_dist_cdf', 1, 4),
+        ('WEDGE_DIST_AXIAL', 'default_wedge_dist_cdf2', 1, 3),
+    ]:
+        entries = list(rows(initializer(tables['modes'], name)))
+        assert len(entries) == count and all(entry[1] == symbols for entry in entries)
+        families.append((key, name, [entries] * 4))
     dest.mkdir(parents=True, exist_ok=True)
     evidence.mkdir(parents=True, exist_ok=True)
     defines, ns, allq, manifest, checks = [], [], [[] for _ in range(4)], [], []
@@ -187,8 +291,11 @@ def generate(avm, dest, evidence):
                               'joint_shell_class_cdf_1', 'joint_shell_last_two_classes_cdf',
                               'shell_offset_low_class_cdf', 'shell_offset_class2_cdf',
                               'shell_offset_other_class_cdf', 'col_mv_greater_flags_cdf',
-                              'col_mv_index_cdf']
-                    expr = name + '.' + fields[path[0]] + ''.join(f'[{i}]' for i in path[1:])
+                              'col_mv_index_cdf', 'amvd_joints_cdf']
+                    if path[0] == 10:
+                        expr = f'{name}.comps[{path[1]}].amvd_indices_cdf'
+                    else:
+                        expr = name + '.' + fields[path[0]] + ''.join(f'[{i}]' for i in path[1:])
                 else:
                     expr = name + ''.join(f'[{i}]' for i in path)
                 checks.append(f'check({q}, {base + row}, {n}, {expr});')

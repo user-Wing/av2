@@ -116,6 +116,23 @@ static void transactions(uint32_t bit_depth, uint32_t format, uint32_t inter,
     SVT_TEST_CHECK(svt_av2_tile_rate_frame(&cfg,blocks,6u,inter?modes:NULL,inter?2u:0u,&expected) == 0);
     SVT_TEST_CHECK(sum == expected);
     svt_av2_tile_rate_free(clean); svt_av2_tile_rate_free(session);
+
+    if (inter && adaptive && bit_depth == 10u && format == 1u && base_q_idx == 150u) {
+        const uint16_t qindex[] = {142u, 158u};
+        cfg.sb_qindex = qindex;
+        memset(coeffs + 3, 0, 3u * sizeof(coeffs[0]));
+        session = NULL;
+        SVT_TEST_CHECK(svt_av2_tile_rate_create(&cfg, &session) == 0);
+        if (!session) return;
+        SVT_TEST_CHECK_EQ_INT(svt_av2_tile_rate_current_qindex(session), 150u);
+        SVT_TEST_CHECK(svt_av2_tile_rate_trial(session, 0u, 0u, blocks, 3u, modes, 1u, 0, &repeat) == 0);
+        SVT_TEST_CHECK_EQ_INT(svt_av2_tile_rate_current_qindex(session), 150u);
+        SVT_TEST_CHECK(svt_av2_tile_rate_trial(session, 0u, 0u, blocks, 3u, modes, 1u, 1, &repeat) == 0);
+        SVT_TEST_CHECK_EQ_INT(svt_av2_tile_rate_current_qindex(session), 142u);
+        SVT_TEST_CHECK(svt_av2_tile_rate_trial(session, 1u, 0u, blocks + 3, 3u, modes + 1, 1u, 1, &repeat) == 0);
+        SVT_TEST_CHECK_EQ_INT(svt_av2_tile_rate_current_qindex(session), 142u);
+        svt_av2_tile_rate_free(session);
+    }
 }
 
 typedef struct Path {

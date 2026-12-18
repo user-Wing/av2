@@ -192,6 +192,7 @@ static void test_config_default(void) {
     SVT_TEST_CHECK_EQ_INT(cfg.use_256x256_superblock, 0);
     SVT_TEST_CHECK_EQ_INT(cfg.use_128x128_superblock, 0);
     SVT_TEST_CHECK_EQ_INT(cfg.seq_tile_info_present_flag, 0);
+    SVT_TEST_CHECK_EQ_INT(cfg.enable_ref_frame_mvs | cfg.reduced_ref_frame_mvs_mode, 0u);
 }
 
 static int write_cfg(const SvtAv2SequenceHeaderConfig* cfg) {
@@ -294,7 +295,83 @@ static void test_m3_supported_profile_pairs(void) {
     SVT_TEST_CHECK_EQ_INT(svt_av2_sequence_header_write_multi(&bw, &cfg), SVT_AV2_BW_ERROR_UNSUPPORTED);
 }
 
+static uint32_t read_bits(const uint8_t* data, size_t pos, size_t count) {
+    uint32_t value = 0u;
+    for (size_t i = pos; i < pos + count; ++i)
+        value = (value << 1u) | ((data[i >> 3u] >> (7u - (i & 7u))) & 1u);
+    return value;
+}
+
+static void test_tmvp_sequence_bits(void) {
+    uint8_t disabled[32], enabled[32];
+    SvtAv2BitWriter bw;
+    SvtAv2SequenceHeaderConfig cfg;
+    svt_av2_sequence_header_config_default(&cfg, 64u, 64u);
+    cfg.low_delay_p = cfg.dual_ref = cfg.enable_refmvbank = 1u;
+    cfg.order_hint_bits = 6u;
+
+    /* Frozen AVM: 64 bits through the default intra config, then four motion
+     * modes, masked compound, TMVP enable, optional reduced, and 4 hint bits.
+     * The following refmvbank, disabled DRL reorder and explicit map/count
+     * flags are all 1; the two DPB slots are counted as 0001. */
+    const size_t enable_pos = 69u;
+    svt_av2_bit_writer_init(&bw, disabled, sizeof(disabled));
+    SVT_TEST_CHECK_EQ_INT(svt_av2_sequence_header_write_multi(&bw, &cfg), SVT_AV2_BW_OK);
+    const size_t disabled_bits = svt_av2_bit_writer_bits_written(&bw);
+    SVT_TEST_CHECK_EQ_INT(disabled_bits, 141u);
+    SVT_TEST_CHECK_EQ_INT(read_bits(disabled, enable_pos, 5u), 5u); /* 0, 0101 */
+    SVT_TEST_CHECK_EQ_INT(read_bits(disabled, enable_pos + 5u, 8u), 0xf1u);
+    SVT_TEST_CHECK_EQ_INT(read_bits(disabled, 92u, 2u), 0u); /* TIP and trajectory */
+    SVT_TEST_CHECK_EQ_INT(read_bits(disabled, 101u, 1u), 0u); /* BRU */
+
+    cfg.enable_ref_frame_mvs = 1u;
+    for (uint32_t reduced = 0u; reduced <= 1u; ++reduced) {
+        cfg.reduced_ref_frame_mvs_mode = reduced;
+        svt_av2_bit_writer_init(&bw, enabled, sizeof(enabled));
+        SVT_TEST_CHECK_EQ_INT(svt_av2_sequence_header_write_multi(&bw, &cfg), SVT_AV2_BW_OK);
+        SVT_TEST_CHECK_EQ_INT(svt_av2_bit_writer_bits_written(&bw), disabled_bits + 1u);
+        SVT_TEST_CHECK_EQ_INT(read_bits(enabled, enable_pos, 2u), 2u + reduced);
+        for (size_t i = 0u; i < enable_pos; ++i)
+            SVT_TEST_CHECK_EQ_INT(read_bits(enabled, i, 1u), read_bits(disabled, i, 1u));
+        for (size_t i = enable_pos + 1u; i < disabled_bits; ++i)
+            SVT_TEST_CHECK_EQ_INT(read_bits(enabled, i + 1u, 1u), read_bits(disabled, i, 1u));
+    }
+}
+
+static void test_tmvp_sequence_validation(void) {
+    static const struct {
+        uint32_t enable, reduced, low_delay, sb128, sb256;
+        int multi, expected;
+    } invalid[] = {
+        {2, 0, 1, 0, 0, 1, SVT_AV2_BW_ERROR_RANGE},
+        {1, 2, 1, 0, 0, 1, SVT_AV2_BW_ERROR_RANGE},
+        {0, 1, 1, 0, 0, 1, SVT_AV2_BW_ERROR_RANGE},
+        {1, 0, 0, 0, 0, 1, SVT_AV2_BW_ERROR_UNSUPPORTED},
+        {1, 0, 1, 1, 0, 1, SVT_AV2_BW_ERROR_UNSUPPORTED},
+        {1, 0, 1, 0, 1, 1, SVT_AV2_BW_ERROR_UNSUPPORTED},
+        {1, 0, 1, 0, 0, 0, SVT_AV2_BW_ERROR_UNSUPPORTED},
+    };
+    uint8_t buf[32];
+    for (size_t i = 0u; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        SvtAv2BitWriter bw;
+        SvtAv2SequenceHeaderConfig cfg;
+        svt_av2_sequence_header_config_default(&cfg, 64u, 64u);
+        cfg.enable_ref_frame_mvs = invalid[i].enable;
+        cfg.reduced_ref_frame_mvs_mode = invalid[i].reduced;
+        cfg.low_delay_p = invalid[i].low_delay;
+        cfg.use_128x128_superblock = invalid[i].sb128;
+        cfg.use_256x256_superblock = invalid[i].sb256;
+        svt_av2_bit_writer_init(&bw, buf, sizeof(buf));
+        const int status = invalid[i].multi ? svt_av2_sequence_header_write_multi(&bw, &cfg)
+                                            : svt_av2_sequence_header_write(&bw, &cfg);
+        SVT_TEST_CHECK_EQ_INT(status, invalid[i].expected);
+        SVT_TEST_CHECK_EQ_INT(svt_av2_bit_writer_bits_written(&bw), 0u);
+    }
+}
+
 int main(void) {
+    test_tmvp_sequence_bits();
+    test_tmvp_sequence_validation();
     test_m3_supported_profile_pairs();
     test_uvlc();
     test_ns();

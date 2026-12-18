@@ -55,6 +55,9 @@ static void test_header_defaults(void) {
     SVT_TEST_CHECK(cfg.base_q_idx == 100u); /* non-lossless */
     SVT_TEST_CHECK(cfg.frame_width == 64u);
     SVT_TEST_CHECK(cfg.frame_height == 64u);
+    SVT_TEST_CHECK_EQ_INT(cfg.enable_ref_frame_mvs | cfg.allow_ref_frame_mvs |
+                          cfg.reduced_ref_frame_mvs_mode, 0u);
+    SVT_TEST_CHECK(cfg.temporal_mvp == NULL);
 }
 
 static void test_header_bytes(void) {
@@ -135,6 +138,95 @@ static uint32_t read_bits(const uint8_t* data, size_t pos, size_t count) {
     for (size_t i = pos; i < pos + count; ++i)
         value = (value << 1u) | ((data[i >> 3u] >> (7u - (i & 7u))) & 1u);
     return value;
+}
+
+static void test_tmvp_frame_bits(void) {
+    uint8_t disabled[16], enabled[16];
+    SvtAv2BitWriter bw;
+    SvtAv2FrameHeaderConfig cfg;
+    for (uint32_t refs = 1u; refs <= 2u; ++refs) {
+        svt_av2_frame_header_config_default(&cfg, 64u, 64u);
+        cfg.multi_frame = cfg.inter_frame = cfg.dual_ref = 1u;
+        cfg.logical_ref_count = refs;
+        cfg.reference_slot = cfg.refresh_mask = 1u;
+        cfg.order_hint = 5u;
+        cfg.mv_half = cfg.reduced_tx_set = 2u;
+        cfg.sharp_filter = 1u;
+
+        /* 13 bits through the hint, then primary (5), refresh (2), explicit
+         * map (1), count (3) and one bit per slot. TMVP goes between the last
+         * slot and screen content, with no sampling selector at SB64. */
+        const size_t allow_pos = 24u + refs;
+        svt_av2_bit_writer_init(&bw, disabled, sizeof(disabled));
+        SVT_TEST_CHECK_EQ_INT(svt_av2_frame_header_write(&bw, &cfg), SVT_AV2_BW_OK);
+        const size_t disabled_bits = svt_av2_bit_writer_bits_written(&bw);
+        SVT_TEST_CHECK_EQ_INT(disabled_bits, allow_pos + 27u);
+        SVT_TEST_CHECK_EQ_INT(read_bits(disabled, 20u, 4u + refs), refs == 1u ? 19u : 42u);
+        /* Screen, integer, IBC, quarter, filter=SHARP, static CDF, uniform tile. */
+        SVT_TEST_CHECK_EQ_INT(read_bits(disabled, allow_pos, 9u), 0x12bu);
+
+        cfg.enable_ref_frame_mvs = 1u;
+        for (uint32_t reduced = 0u; reduced <= 1u; ++reduced) {
+            cfg.reduced_ref_frame_mvs_mode = reduced;
+            for (uint32_t allow = 0u; allow < refs; ++allow) {
+                cfg.allow_ref_frame_mvs = allow;
+                svt_av2_bit_writer_init(&bw, enabled, sizeof(enabled));
+                SVT_TEST_CHECK_EQ_INT(svt_av2_frame_header_write(&bw, &cfg), SVT_AV2_BW_OK);
+                SVT_TEST_CHECK_EQ_INT(svt_av2_bit_writer_bits_written(&bw), disabled_bits + 1u);
+                SVT_TEST_CHECK_EQ_INT(read_bits(enabled, allow_pos, 1u), allow);
+                for (size_t i = 0u; i < allow_pos; ++i)
+                    SVT_TEST_CHECK_EQ_INT(read_bits(enabled, i, 1u), read_bits(disabled, i, 1u));
+                for (size_t i = allow_pos; i < disabled_bits; ++i)
+                    SVT_TEST_CHECK_EQ_INT(read_bits(enabled, i + 1u, 1u), read_bits(disabled, i, 1u));
+            }
+        }
+    }
+
+    /* An enabled sequence carries the capability through KEY without adding a
+     * frame bit, unlike the one-reference inter frame used to seed history. */
+    svt_av2_frame_header_config_default(&cfg, 64u, 64u);
+    cfg.multi_frame = cfg.dual_ref = 1u;
+    svt_av2_bit_writer_init(&bw, disabled, sizeof(disabled));
+    SVT_TEST_CHECK_EQ_INT(svt_av2_frame_header_write(&bw, &cfg), SVT_AV2_BW_OK);
+    const size_t key_bits = svt_av2_bit_writer_bits_written(&bw);
+    cfg.enable_ref_frame_mvs = cfg.reduced_ref_frame_mvs_mode = 1u;
+    svt_av2_bit_writer_init(&bw, enabled, sizeof(enabled));
+    SVT_TEST_CHECK_EQ_INT(svt_av2_frame_header_write(&bw, &cfg), SVT_AV2_BW_OK);
+    SVT_TEST_CHECK_EQ_INT(svt_av2_bit_writer_bits_written(&bw), key_bits);
+    SVT_TEST_CHECK(memcmp(disabled, enabled, (key_bits + 7u) / 8u) == 0);
+}
+
+static void test_tmvp_frame_validation(void) {
+    static const struct {
+        uint32_t enable, reduced, allow, multi, inter, refs, sb_shift;
+        int expected;
+    } invalid[] = {
+        {2, 0, 0, 1, 1, 2, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_RANGE},
+        {1, 2, 0, 1, 1, 2, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_RANGE},
+        {1, 0, 2, 1, 1, 2, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_RANGE},
+        {0, 1, 0, 1, 1, 2, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_RANGE},
+        {0, 0, 1, 1, 1, 2, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_RANGE},
+        {1, 0, 0, 0, 0, 0, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_UNSUPPORTED},
+        {1, 0, 1, 1, 0, 0, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_UNSUPPORTED},
+        {1, 0, 1, 1, 1, 1, SVT_AV2_FRAME_SB_SHIFT_64, SVT_AV2_BW_ERROR_UNSUPPORTED},
+        {1, 0, 0, 1, 1, 2, SVT_AV2_FRAME_SB_SHIFT_128, SVT_AV2_BW_ERROR_UNSUPPORTED},
+    };
+    uint8_t buf[16];
+    for (size_t i = 0u; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        SvtAv2BitWriter bw;
+        SvtAv2FrameHeaderConfig cfg;
+        svt_av2_frame_header_config_default(&cfg, 64u, 64u);
+        cfg.enable_ref_frame_mvs = invalid[i].enable;
+        cfg.reduced_ref_frame_mvs_mode = invalid[i].reduced;
+        cfg.allow_ref_frame_mvs = invalid[i].allow;
+        cfg.multi_frame = cfg.dual_ref = invalid[i].multi;
+        cfg.inter_frame = invalid[i].inter;
+        cfg.logical_ref_count = invalid[i].refs;
+        cfg.sb_shift = invalid[i].sb_shift;
+        svt_av2_bit_writer_init(&bw, buf, sizeof(buf));
+        SVT_TEST_CHECK_EQ_INT(svt_av2_frame_header_write(&bw, &cfg), invalid[i].expected);
+        SVT_TEST_CHECK_EQ_INT(svt_av2_bit_writer_bits_written(&bw), 0u);
+    }
 }
 
 static void test_dual_ref_headers(void) {
@@ -544,6 +636,8 @@ static void test_two_logical_ref_packets(void) {
 }
 
 int main(void) {
+    test_tmvp_frame_bits();
+    test_tmvp_frame_validation();
     test_two_logical_ref_packets();
     test_dual_ref_headers();
     test_dual_ref_packets();

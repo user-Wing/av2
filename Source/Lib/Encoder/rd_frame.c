@@ -49,6 +49,7 @@
 #endif
 #include "inter_profile.h"
 #include "rd_frame.h"
+#include "warp_predict.h"
 #include "transform_path.h"
 #include "transform.h"
 #include "intra_ist_transform.h"
@@ -235,6 +236,7 @@ typedef struct RdInterTail {
     uint8_t counts[INTER_FINE_MAX_LEAVES * 3u];
     uint64_t mask, zero_mask;
     int try_sparse_planes, try_levels, apply_levels;
+    uint32_t max_priced_levels, trim_lambda_percent;
     SvtAv2EntropyModels proposal_models;
     uint64_t trials, accepts, coeffs[3], leaves[3], zero_tbs, rate_saved_q12;
     int trace;
@@ -253,16 +255,29 @@ typedef struct RdWork {
     uint8_t leaf_at[16][16]; /* 4x4 luma tile to causal leaf index. */
     uint8_t ist[RD_MAX_LEAVES];
     uint32_t ist_trials, ist_wins;
+    uint32_t inter_ist_trials, inter_ist_wins;
+    uint8_t cctx_type[RD_MAX_LEAVES];
+    uint32_t cctx_trials, cctx_wins;
+    int32_t cctx_qcoeff[2][1024], cctx_dqcoeff[2][1024];
     int ist_all_leaves;
     uint32_t video_rect, video_rect_trials, video_rect_wins;
     int rank_intra_only;
     int detail_rd;
     int qm_trellis;
     int full_inter_fine;
+    uint32_t fine_passes, fine_min_size, near_limit, edge_max_leaves, rect_min_size;
     int mixed_inter_fine;
     int wide_inter_me;
     int hierarchical_inter_me;
     int coarse_long_hme, local_motion_splits;
+    uint32_t static_sb_sad;
+    int static_skip_mode;
+    int static_global, camera_root_rd, camera_edge_rect, static_edge_strips;
+    int camera_pair_tree, camera_bottom_full;
+    uint32_t camera_pair_tree_wins, camera_bottom_full_wins;
+    uint32_t clipped_global_mask;
+    uint32_t static_global_wins, camera_rd_wins, camera_edge_rect_wins;
+    uint32_t long_hme_min_sad;
     uint32_t me_mv_weight;
     int fine_reference_search;
     uint16_t* me_pyramid[3];
@@ -326,11 +341,38 @@ typedef struct RdWork {
     SvtAv2MotionVector mvs[RD_MAX_LEAVES];
     SvtAv2MotionVector q3_seed[INTER_FINE_MAX_LEAVES]; /* Raw projected override, distinct from actual per-prefix MV. */
     uint32_t compound_mask, near_compound_mask, new_compound_mask;
+    uint32_t same_ref_trials, same_ref_wins, same_ref_drl_fallbacks;
     SvtAv2MotionVector compound_seed[32];
     int search_near_compound;
+    uint8_t interpolation_filter[32];
+    uint32_t interpolation_trials, interpolation_wins;
+    uint32_t idtx_trials, idtx_wins;
+    uint32_t rect_tx_trials, rect_tx_wins, square_tx_trials, square_tx_wins;
+    uint8_t tx_partition[RD_MAX_LEAVES];
+    uint32_t tx_partition_trials, tx_partition_wins;
+    uint32_t drl_search, drl_candidate_index, drl_mask, drl_near_mask, drl_trials, drl_wins;
+    int drl_terminal;
+    uint8_t drl_index[INTER_FINE_MAX_LEAVES];
+    uint32_t integer_mv_mask, integer_mv_trials, integer_mv_wins;
+    uint8_t cwp_index[32];
+    uint32_t cwp_trials, cwp_wins;
+    uint8_t blend_mask[32];
+    uint32_t wedge_trials, wedge_wins;
+    uint32_t diff_trials, diff_wins;
+    uint8_t interintra_type[RD_MAX_LEAVES];
+    uint32_t interintra_trials, interintra_wins;
+    uint8_t bawp[RD_MAX_LEAVES];
+    uint32_t bawp_trials, bawp_wins;
+    int interpolation_rd;
+    uint32_t skip_mode_mask, skip_mode_trials, skip_mode_wins;
+    int skip_mode_rd;
+    uint32_t compound_seeds;
+    int compound_joint_step, compound_single_step;
     uint32_t q3_seed_mask, long_mask; /* One bit per projected coarse/fine coding leaf. */
     int fine_trace, near_trace;
     uint64_t near_trials, near_wins[2], near_odd, near_empty;
+    uint32_t mvp_tree_rd, mvp_tree_trials, mvp_tree_wins[2][2];
+    uint32_t mvp_tree_pair, mvp_tree_pair_wins, mvp_tree_skip_mode_wins;
     uint32_t fine_inter16[2], fine_odd16[2], fine_nonzero16[2], fine_mixed_sb;
     SvtAv2MotionSearchList mv_lists[4];
 #if SVT_AV2_INTER_ME_REUSE
@@ -427,8 +469,9 @@ static void rd_hierarchical_motion(RdWork* work, const SvtAv2FrameBuffer* ref,
     const SvtAv2BlockView* block, SvtAv2MotionSearchResult* result) {
     const unsigned rank = ref == work->reference ? 0u : 1u;
     const int radius = svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / 8;
+    const uint32_t min_sad = work->config->motion_distance[rank] >= 4u ? work->long_hme_min_sad : 2u;
     svt_av2_motion_hme(work->source, ref, work->me_pyramid[0], work->me_pyramid[1u + rank],
-        block, radius, result);
+        block, radius, min_sad, result);
     if (work->config->temporal_motion) {
         int distance = (int)work->config->motion_distance[rank];
         if (!rank && work->config->frame_header.paired_role >= SVT_AV2_ONLY_MIDPOINT) distance = -distance;
@@ -470,7 +513,8 @@ static SvtAv2Error geometry_for_sb(RdWork* work, size_t sb, uint16_t decision) {
             if (error != SVT_AV2_ERROR_NONE) return error;
             if (work->me_pyramid[0]) rd_hierarchical_motion(work, work->reference, &work->leaves[i], &result);
             if (work->wide_inter_me && work->secondary)
-                svt_av2_motion_extend(work->source, work->reference, &work->leaves[i], &result);
+                svt_av2_motion_extend(work->source, work->reference, &work->leaves[i],
+                    svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / 8, &result);
             work->mvs[i] = result.mv;
             /* Work and tile motion vectors are in the frame's signaled unit;
              * the integer-only ME entry points always return full pixels. */
@@ -590,10 +634,17 @@ static int legal_mode(const RdWork* work, uint32_t leaf, uint32_t mode) {
     if (mode == 3u) {
         if (work->secondary != NULL) {
             const SvtAv2BlockView* b = &work->leaves[leaf];
+            if (work->edge_max_leaves && leaf >= work->edge_max_leaves &&
+                (work->region[0].w < 64u || work->region[0].h < 64u)) return 0;
             if (b->w != b->h)
                 return work->video_rect >= 4u && !((b->x % b->w) || (b->y % b->h)) &&
                     ((b->w == 16u && b->h == 32u) || (b->w == 32u && b->h == 16u) ||
-                     (work->video_rect == 6u && ((b->w == 64u && b->h == 32u) || (b->w == 32u && b->h == 64u))));
+                     (work->video_rect == 6u && ((b->w == 64u && b->h == 32u) || (b->w == 32u && b->h == 64u))) ||
+                     (work->camera_edge_rect && b->w == 16u && b->h == 8u &&
+                      b->y + b->h == work->geometry.visible_height) ||
+                     ((work->camera_edge_rect == 2 || work->static_edge_strips) &&
+                      b->w == 64u && (b->h == 16u || b->h == 8u) &&
+                      work->region[0].h < 64u));
             if ((b->w != 32u && b->w != 64u &&
                 !(b->w == 16u && work->config->inter_fine) &&
                 !(b->w == 8u && work->me_pyramid[0]) &&
@@ -658,20 +709,30 @@ static uint32_t rd_smooth_neighbor(const RdWork* work, uint32_t leaf,
 
 /* Only prior leaves in this candidate overlay the committed rate-session MI
  * grid. Their is_new/skip fields are immaterial to the DRL0 spatial stack. */
-static int rd_motion_predict(const RdWork* work, uint32_t leaf, uint32_t rank,
-    SvtAv2MotionVector* predictor) {
-    if (leaf >= RD_MAX_LEAVES) return 0;
-    SvtAv2MotionCell cells[RD_MAX_LEAVES];
+static SvtAv2MotionPrefix rd_motion_prefix(const RdWork* work, uint32_t leaf, SvtAv2MotionCell* cells) {
     for (uint32_t i = 0; i < leaf; ++i) {
         const SvtAv2TileBlockMode* mode = &work->modes[i];
         cells[i] = (SvtAv2MotionCell){mode->mv_x, mode->mv_y, 1u,
             mode->is_inter ? (uint8_t)(1u + mode->reference_rank) : 0u, 0u, 0u,
-            0u /* skip_mode: speculative prefixes are never skip blocks */,
             mode->reference_rank == 2u ? mode->second_x : 0, mode->reference_rank == 2u ? mode->second_y : 0};
+        cells[i].skip_mode = mode->skip_mode;
+        cells[i].global_motion = mode->global_motion;
     }
-    const SvtAv2MotionPrefix prefix = {work->leaves, cells, leaf};
-    return svt_av2_tile_rate_motion_predict(work->rate, &work->leaves[leaf], rank,
+    return (SvtAv2MotionPrefix){work->leaves, cells, leaf};
+}
+
+static int rd_motion_predict_index(const RdWork* work, uint32_t leaf, uint32_t rank, uint32_t index,
+    SvtAv2MotionVector* predictor) {
+    if (leaf >= RD_MAX_LEAVES) return 0;
+    SvtAv2MotionCell cells[RD_MAX_LEAVES];
+    const SvtAv2MotionPrefix prefix = rd_motion_prefix(work, leaf, cells);
+    return svt_av2_tile_rate_motion_predict_index(work->rate, &work->leaves[leaf], rank, index,
         &prefix, &predictor->mv_x, &predictor->mv_y) == 0;
+}
+
+static int rd_motion_predict(const RdWork* work, uint32_t leaf, uint32_t rank,
+    SvtAv2MotionVector* predictor) {
+    return rd_motion_predict_index(work, leaf, rank, 0u, predictor);
 }
 
 /* Clip a search seed to the representable interval and preserve the exact
@@ -706,10 +767,14 @@ static ProjectedModeResult resolve_projected_mode(const RdWork* work, uint32_t l
         return PROJECTED_MODE_ERROR;
     mode->is_inter = 1u;
     mode->reference_rank = leaf < INTER_FINE_MAX_LEAVES ? (work->long_mask >> leaf) & 1u : 0u;
+    mode->drl_index = leaf < INTER_FINE_MAX_LEAVES && ((work->drl_mask >> leaf) & 1u) ?
+        work->drl_index[leaf] : 0u;
     SvtAv2MotionVector predictor, target;
-    if (!rd_motion_predict(work, leaf, mode->reference_rank, &predictor)) return PROJECTED_MODE_ERROR;
-    const SvtAv2MotionVector want = leaf < INTER_FINE_MAX_LEAVES && ((work->long_mask | work->q3_seed_mask) & (1u << leaf)) ? work->q3_seed[leaf] :
-        (SvtAv2MotionVector){2 * work->mvs[leaf].mv_x, 2 * work->mvs[leaf].mv_y};
+    if (!rd_motion_predict_index(work, leaf, mode->reference_rank, mode->drl_index, &predictor))
+        return PROJECTED_MODE_ERROR;
+    const SvtAv2MotionVector want = mode->drl_index && ((work->drl_near_mask >> leaf) & 1u) ?
+        predictor : leaf < INTER_FINE_MAX_LEAVES && ((work->long_mask | work->q3_seed_mask) & (1u << leaf)) ?
+        work->q3_seed[leaf] : (SvtAv2MotionVector){2 * work->mvs[leaf].mv_x, 2 * work->mvs[leaf].mv_y};
     if (!rd_snap_motion(work, want, predictor, &target)) return PROJECTED_MODE_EMPTY;
     mode->mv_x = target.mv_x;
     mode->mv_y = target.mv_y;
@@ -721,6 +786,8 @@ static int rd_projected_mode(const RdWork* work, uint32_t leaf, uint32_t intra_i
     return resolve_projected_mode(work, leaf, intra_inter, mode) == PROJECTED_MODE_OK;
 }
 
+static int rd_inter_motion(const RdWork* work, uint32_t leaf, uint32_t mode, SvtAv2TileBlockMode* resolved);
+
 /* Optional rank/geometry changes can expose a LAST->LONG spatial projection
  * beyond the target/MVD lattice at distance 4+. Reject only that proposal,
  * without reconstructing it or changing the committed MI grid. At distance
@@ -730,6 +797,14 @@ static ProjectedModeResult preflight_projected_path(RdWork* work, const uint8_t*
     if (!work->long_mask || work->config->frame_header.ref_distance[1] <= 3u) return PROJECTED_MODE_OK;
     for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
         SvtAv2TileBlockMode resolved;
+        if (ids[leaf] == 3u && (work->config->frame_header.compound_average == 1u ||
+            (leaf < 32u && (work->compound_mask & (1u << leaf))))) {
+            /* A spatial candidate may use either MV of a preceding
+             * compound block. Preserve that pair in the speculative prefix. */
+            if (!rd_inter_motion(work, leaf, ids[leaf], &resolved)) return PROJECTED_MODE_ERROR;
+            work->modes[leaf] = resolved;
+            continue;
+        }
         const ProjectedModeResult state = resolve_projected_mode(work, leaf, ids[leaf], &resolved);
         if (state != PROJECTED_MODE_OK) {
             if (state == PROJECTED_MODE_EMPTY && work->fine_trace)
@@ -745,12 +820,27 @@ static ProjectedModeResult preflight_projected_path(RdWork* work, const uint8_t*
 
 static int near_compound_mode(const RdWork* work, uint32_t leaf, SvtAv2TileBlockMode* mode) {
     SvtAv2MotionVector a, b;
-    if (!rd_motion_predict(work,leaf,0,&a) || !rd_motion_predict(work,leaf,1,&b)) return 0;
+    if (!rd_motion_predict(work, leaf, 0u, &a)) return 0;
+    if (!work->secondary) b = a;
+    else if (!rd_motion_predict(work, leaf, 1u, &b)) return 0;
     *mode = (SvtAv2TileBlockMode){1u,a.mv_x,a.mv_y,2u,b.mv_x,b.mv_y};
     return 1;
 }
 
-static int rd_inter_mode(const RdWork* work, uint32_t leaf, uint32_t mode,
+static SvtAv2TileBlockMode global_compound_mode(const RdWork* work, const SvtAv2BlockView* b) {
+    const SvtAv2GlobalMotion* global = work->config->frame_header.global_motion;
+    SvtAv2TileBlockMode mode = {.is_inter = 1u, .reference_rank = 2u};
+    if (global[1].zoom) {
+        mode.global_motion = 1u;
+        svt_av2_global_motion_vector(&global[0], b->x, b->y, b->w, b->h, &mode.mv_x, &mode.mv_y);
+        svt_av2_global_motion_vector(&global[1], b->x, b->y, b->w, b->h, &mode.second_x, &mode.second_y);
+        mode.mv_x *= 2; mode.mv_y *= 2;
+        mode.second_x *= 2; mode.second_y *= 2;
+    }
+    return mode;
+}
+
+static int rd_inter_motion(const RdWork* work, uint32_t leaf, uint32_t mode,
     SvtAv2TileBlockMode* resolved) {
     if (mode == 3u && (work->config->frame_header.compound_average == 1u ||
         (leaf < 32u && (work->compound_mask & (1u<<leaf))))) {
@@ -758,19 +848,153 @@ static int rd_inter_mode(const RdWork* work, uint32_t leaf, uint32_t mode,
             if (!near_compound_mode(work,leaf,resolved)) return 0;
             if (work->new_compound_mask & (1u<<leaf)) {
                 SvtAv2MotionVector snapped, pred = {resolved->second_x,resolved->second_y};
-                if (!rd_snap_motion(work,work->compound_seed[leaf],pred,&snapped)) return 0;
+                if (!work->secondary) snapped = work->compound_seed[leaf];
+                else if (!rd_snap_motion(work,work->compound_seed[leaf],pred,&snapped)) return 0;
                 resolved->second_x = snapped.mv_x;
                 resolved->second_y = snapped.mv_y;
             }
             return 1;
         }
-        *resolved = (SvtAv2TileBlockMode){1u, 0, 0, 2u, 0, 0};
+        *resolved = global_compound_mode(work, &work->leaves[leaf]);
         return 1;
     }
     if (work->secondary != NULL) return rd_projected_mode(work, leaf, mode, resolved);
     *resolved = mode == 3u ? (SvtAv2TileBlockMode){1u, work->mvs[leaf].mv_x, work->mvs[leaf].mv_y, 0u, 0, 0} :
         (SvtAv2TileBlockMode){0};
+    if (mode == 3u && leaf < INTER_FINE_MAX_LEAVES && ((work->drl_mask >> leaf) & 1u)) {
+        resolved->drl_index = work->drl_index[leaf];
+        if ((work->drl_near_mask >> leaf) & 1u) {
+            SvtAv2MotionVector predictor;
+            if (!rd_motion_predict_index(work, leaf, 0u, resolved->drl_index, &predictor)) return 0;
+            resolved->mv_x = predictor.mv_x;
+            resolved->mv_y = predictor.mv_y;
+        }
+    }
     return 1;
+}
+
+static SvtAv2TileBlockMode global_single_mode(const RdWork* work, const SvtAv2BlockView* block) {
+    SvtAv2TileBlockMode mode = {.is_inter = 1u, .global_motion = 1u};
+    svt_av2_global_motion_vector(&work->config->frame_header.global_motion[0],
+        block->x, block->y, block->w, block->h, &mode.mv_x, &mode.mv_y);
+    return mode;
+}
+
+static int rd_inter_mode(const RdWork* work, uint32_t leaf, uint32_t mode, SvtAv2TileBlockMode* resolved) {
+    if (mode == 3u && (work->static_global ||
+        (leaf < 32u && ((work->clipped_global_mask >> leaf) & 1u)))) {
+        const SvtAv2BlockView* b = &work->leaves[leaf];
+        if (work->secondary) {
+            *resolved = global_compound_mode(work, &work->leaves[leaf]);
+            return 1;
+        }
+        *resolved = global_single_mode(work, b);
+        return 1;
+    }
+    if (work->config->frame_header.camera_skip && mode == 3u && !leaf && (work->skip_mode_mask & 1u) &&
+        svt_av2_tile_rate_camera_skip(work->rate, &work->leaves[leaf], resolved))
+        return 1;
+    if (!rd_inter_motion(work, leaf, mode, resolved)) return 0;
+    resolved->interpolation_flip = mode == 3u && leaf < 32u ? work->interpolation_filter[leaf] : 0u;
+    resolved->skip_mode = mode == 3u && leaf < INTER_FINE_MAX_LEAVES && ((work->skip_mode_mask >> leaf) & 1u);
+    resolved->integer_mv = mode == 3u && leaf < 32u && ((work->integer_mv_mask >> leaf) & 1u);
+    resolved->cwp_index = resolved->reference_rank == 2u && leaf < 32u ? work->cwp_index[leaf] : 0u;
+    resolved->blend_mask = resolved->reference_rank == 2u && leaf < 32u ? work->blend_mask[leaf] : 0u;
+    const uint8_t bawp = resolved->is_inter && resolved->reference_rank < 2u ? work->bawp[leaf] : 0u;
+    resolved->bawp_chroma = bawp == 4u;
+    resolved->bawp = resolved->bawp_chroma ? 1u : bawp;
+    resolved->interintra = resolved->is_inter && resolved->reference_rank < 2u && !resolved->bawp ?
+        work->interintra_type[leaf] : 0u;
+    return 1;
+}
+
+static SvtAv2Error blend_interintra(const RdWork* work, uint32_t leaf, const SvtAv2BlockView* block,
+    uint32_t plane, uint32_t type, uint8_t* intra_pixels, uint16_t* prediction) {
+    static const uint8_t weights[128] = {
+        60,58,56,54,52,50,48,47,45,44,42,41,39,38,37,35,34,33,32,31,30,29,28,27,26,25,24,23,22,22,21,20,
+        19,19,18,18,17,16,16,15,15,14,14,13,13,12,12,12,11,11,10,10,10,9,9,9,8,8,8,8,7,7,7,7,
+        6,6,6,6,6,5,5,5,5,5,4,4,4,4,4,4,4,4,3,3,3,3,3,3,3,3,3,2,2,2,2,2,
+        2,2,2,2,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    };
+    const uint32_t mode = type == 4u ? SVT_AV2_INTRA_SMOOTH : type - 1u;
+    const int32_t scale = plane && work->source->chroma_format == SVT_AV2_CHROMA_420 ? 2 : 1;
+    const int tr = reference_decoded(work, leaf, (int32_t)(block->x + block->w) * scale,
+        ((int32_t)block->y - 1) * scale);
+    const int bl = reference_decoded(work, leaf, ((int32_t)block->x - 1) * scale,
+        (int32_t)(block->y + block->h) * scale);
+    const uint32_t step = work->source->bit_depth > 8u ? 2u : 1u;
+    const uint32_t stride = block->w * step;
+    const SvtAv2IntraBlock intra = {block->x, block->y, block->w, block->h, plane};
+    const SvtAv2Error error = svt_av2_intra_basic_predict(work->recon, &intra, mode, tr, bl, intra_pixels, stride);
+    if (error != SVT_AV2_ERROR_NONE) return error;
+    if (type == 1u && work->config->frame_header.enable_ibp)
+        svt_av2_intra_ibp_dc(work->recon, &intra, intra_pixels, stride);
+    const uint32_t mask_scale = 128u / SVT_AV2_MAX(block->w, block->h);
+    for (uint32_t y = 0u; y < block->h; ++y) {
+        for (uint32_t x = 0u; x < block->w; ++x) {
+            const uint32_t at = y * block->w + x;
+            const uint32_t distance = type == 2u ? y : type == 3u ? x : SVT_AV2_MIN(x, y);
+            const uint32_t w = type == 1u ? 32u : weights[distance * mask_scale];
+            const uint32_t pred = svt_av2_sample_load(intra_pixels + (size_t)at * step, work->source->bit_depth);
+            prediction[at] = (uint16_t)((w * pred + (64u - w) * prediction[at] + 32u) >> 6);
+        }
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
+static const SvtAv2FrameBuffer* bawp_template(const RdWork* work, const SvtAv2BlockView* b,
+        const SvtAv2TileBlockMode* mode, uint32_t plane, int32_t* rx, int32_t* ry) {
+    const SvtAv2FrameBuffer* ref = mode->reference_rank ? work->secondary : work->reference;
+    const int32_t scale = work->secondary ? 1 : 2;
+    const uint32_t ss = plane && ref->chroma_format == SVT_AV2_CHROMA_420;
+    const int32_t mx = mode->mv_x * scale, my = mode->mv_y * scale;
+    *rx = (int32_t)b->x + ((mx + 3 + (mx >= 0)) >> (3u + ss));
+    *ry = (int32_t)b->y + ((my + 3 + (my >= 0)) >> (3u + ss));
+    return *rx >= 1 && *ry >= 1 && (uint32_t)*rx + b->w <= svt_av2_picture_plane_width(ref, plane) &&
+        (uint32_t)*ry + b->h <= svt_av2_picture_plane_height(ref, plane) ? ref : NULL;
+}
+
+static SvtAv2Error apply_bawp(const RdWork* work, const SvtAv2BlockView* b, const SvtAv2TileBlockMode* mode,
+        uint32_t plane, uint16_t* prediction, uint32_t step, int32_t* alpha) {
+    int32_t rx, ry;
+    const SvtAv2FrameBuffer* ref = bawp_template(work, b, mode, plane, &rx, &ry);
+    if (!ref) return SVT_AV2_ERROR_INVALID_STATE;
+    const uint32_t limit_samples = plane ? 8u : 16u;
+    const uint32_t bw = SVT_AV2_MIN(b->w, limit_samples), bh = SVT_AV2_MIN(b->h, limit_samples);
+    uint32_t count[2] = {b->y ? bw : 0u, b->x ? bh : 0u};
+    if (count[0] && count[1] && (bw != 16u || bh != 16u))
+        count[0] = count[1] = bw > 4u && bh > 4u ? 8u : 4u;
+    const uint32_t bd = work->recon->bit_depth;
+    int32_t sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (uint32_t side = 0u; side < 2u; ++side) {
+        if (!count[side]) continue;
+        const uint32_t delta = (side ? bh : bw) / count[side];
+        const uint32_t rs = side ? ref->strides[plane] : step;
+        const uint32_t cs = side ? work->recon->strides[plane] : step;
+        const uint8_t* r = ref->planes[plane] + (size_t)(ry - !side) * ref->strides[plane] + (rx - side) * step;
+        const uint8_t* c = work->recon->planes[plane] +
+            (size_t)(b->y - !side) * work->recon->strides[plane] + (b->x - side) * step;
+        for (uint32_t j = 0u; j < count[side]; ++j) {
+            const uint32_t i = j * delta + delta / 2u;
+            const int32_t x = svt_av2_sample_load(r + i * rs, bd);
+            const int32_t y = svt_av2_sample_load(c + i * cs, bd);
+            sx += x; sy += y;
+            if (!*alpha) { sxx += x * x; sxy += x * y; }
+        }
+    }
+    const int32_t n = (int32_t)(count[0] + count[1]);
+    if (!n) { *alpha = 256; return SVT_AV2_ERROR_NONE; }
+    if (!*alpha)
+        *alpha = svt_av2_linear_alpha_q8(sxy - (int32_t)((int64_t)sx * sy / n),
+            (uint32_t)(sxx - (int32_t)((int64_t)sx * sx / n)));
+    if (!*alpha) *alpha = 256;
+    const int32_t beta = (256 * sy - sx * *alpha) / n;
+    const int32_t limit = (1 << bd) - 1;
+    for (uint32_t i = 0u; prediction && i < b->w * b->h; ++i) {
+        const int32_t sample = (*alpha * prediction[i] + beta) >> 8;
+        prediction[i] = (uint16_t)(sample < 0 ? 0 : sample > limit ? limit : sample);
+    }
+    return SVT_AV2_ERROR_NONE;
 }
 
 static SvtAv2Error predict_with_motion(RdWork* work, uint32_t leaf, uint32_t mode,
@@ -781,7 +1005,7 @@ static SvtAv2Error predict_with_motion(RdWork* work, uint32_t leaf, uint32_t mod
     const int direct = work->config->rd_mode == 3u && work->source->bit_depth == 10u &&
         ((const unsigned char*)&one)[0] == 1u;
     const uint32_t step = work->source->bit_depth > 8u ? 2u : 1u;
-    const uint32_t first=plane_selection==2 || (work->uv_y_cache==2u && plane_selection==0)?1u:0u;
+    uint32_t first=plane_selection==2 || (work->uv_y_cache==2u && plane_selection==0)?1u:0u;
     SvtAv2TileBlockMode local;
     const SvtAv2FrameBuffer* projected_ref = NULL;
     if (mode == 3u) {
@@ -791,15 +1015,67 @@ static SvtAv2Error predict_with_motion(RdWork* work, uint32_t leaf, uint32_t mod
         }
         if (work->secondary != NULL) projected_ref = resolved->reference_rank ? work->secondary : work->reference;
     }
+    const uint32_t interpolation = mode == 3u ? resolved->interpolation_flip : 0u;
+    const int kernel = mode == 3u && resolved->skip_mode ? 0 :
+        interpolation == 2u ? SVT_AV2_INTER_KERNEL_SMOOTH :
+        work->config->frame_header.regular_filter ^ interpolation;
+    uint8_t mask[64u * 64u];
+    if (mode == 3u && resolved->blend_mask) {
+        first = 0u;
+        if (resolved->blend_mask >= 3u) {
+            const uint32_t wedge = (resolved->blend_mask - 3u) / 2u;
+            svt_av2_inter_wedge_mask(mask, blocks[0].w, blocks[0].h, wedge / 4u, wedge % 4u,
+                (resolved->blend_mask - 3u) & 1u);
+        }
+    }
+    int32_t bawp_alpha = 0;
+    if (mode == 3u && resolved->bawp > 1u) {
+        SvtAv2MotionVector mvp;
+        if (!rd_motion_predict_index(work, leaf, resolved->reference_rank, resolved->drl_index, &mvp))
+            return SVT_AV2_ERROR_INVALID_STATE;
+        const int is_new = resolved->mv_x != mvp.mv_x || resolved->mv_y != mvp.mv_y;
+        const int distance = work->config->motion_distance[resolved->reference_rank] > 4u;
+        const int delta = 16 * ((is_new ? 3 : 1) + distance);
+        bawp_alpha = resolved->bawp == 2u ? 256 - delta : 256 + delta;
+    }
+    if (mode == 3u && resolved->bawp_chroma && first) {
+        const SvtAv2Error error = apply_bawp(work, &blocks[0], resolved, 0u, NULL, step, &bawp_alpha);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
     for (uint32_t plane=first;plane<(plane_selection==1?1u:3u);++plane) {
         const SvtAv2BlockView* block = &blocks[plane];
         SvtAv2Error error;
-        if (mode == 3u && resolved->reference_rank == 2u &&
+        if (mode == 3u && resolved->global_motion && resolved->reference_rank == 2u) {
+            const SvtAv2GlobalMotion* global = work->config->frame_header.global_motion;
+            const int32_t scale0 = 65536 + 64 * global[0].zoom, scale1 = 65536 + 64 * global[1].zoom;
+            const SvtAv2WarpModel warp[2] = {
+                {{8192 * global[0].tx, 8192 * global[0].ty, scale0, 0, 0, scale0}},
+                {{8192 * global[1].tx, 8192 * global[1].ty, scale1, 0, 0, scale1}}
+            };
+            if (!svt_av2_warp_predict_compound(warp, work->reference, work->secondary, plane, block, prediction[plane]))
+                return SVT_AV2_ERROR_INVALID_STATE;
+            error = SVT_AV2_ERROR_NONE;
+        } else if (mode == 3u && resolved->global_motion) {
+            const SvtAv2GlobalMotion* global = &work->config->frame_header.global_motion[0];
+            const int32_t scale = 65536 + 64 * global->zoom;
+            const SvtAv2WarpModel warp = {{8192 * global->tx, 8192 * global->ty, scale, 0, 0, scale}};
+            if (!svt_av2_warp_predict_plane(&warp, work->reference, plane, block, prediction[plane]))
+                return SVT_AV2_ERROR_INVALID_STATE;
+            error = SVT_AV2_ERROR_NONE;
+        } else if (mode == 3u && resolved->blend_mask) {
+            error = svt_av2_inter_predict_compound_masked(work->reference, work->secondary, plane, block,
+                (SvtAv2EighthPelMotionVector){resolved->mv_x, resolved->mv_y},
+                (SvtAv2EighthPelMotionVector){resolved->second_x, resolved->second_y},
+                kernel, mask, resolved->blend_mask < 3u ? resolved->blend_mask : 0u, prediction[plane]);
+        } else if (mode == 3u && resolved->reference_rank == 2u &&
             (resolved->mv_x || resolved->mv_y || resolved->second_x || resolved->second_y)) {
-            error = svt_av2_inter_predict_compound(work->reference,work->secondary,plane,block,
-                (SvtAv2EighthPelMotionVector){resolved->mv_x,resolved->mv_y},
-                (SvtAv2EighthPelMotionVector){resolved->second_x,resolved->second_y},
-                work->config->frame_header.regular_filter, prediction[plane]);
+            static const uint8_t weights[5] = {8u, 12u, 4u, 10u, 6u};
+            const SvtAv2FrameBuffer* second = work->secondary ? work->secondary : work->reference;
+            const int scale = work->secondary ? 1 : 2;
+            error = svt_av2_inter_predict_compound_weighted(work->reference, second, plane, block,
+                (SvtAv2EighthPelMotionVector){resolved->mv_x * scale, resolved->mv_y * scale},
+                (SvtAv2EighthPelMotionVector){resolved->second_x * scale, resolved->second_y * scale},
+                kernel, weights[resolved->cwp_index], prediction[plane]);
         } else if (mode == 3u && resolved->reference_rank == 2u) {
             for (unsigned y = 0; y < block->h; ++y) {
                 const uint8_t* a = work->reference->planes[plane] + (size_t)(block->y+y)*work->reference->strides[plane] + block->x*step;
@@ -809,11 +1085,14 @@ static SvtAv2Error predict_with_motion(RdWork* work, uint32_t leaf, uint32_t mod
                         svt_av2_sample_load(b+x*step,work->source->bit_depth) + 1u) >> 1u);
             }
             error = SVT_AV2_ERROR_NONE;
-        } else if (mode == 3u && work->config->frame_header.regular_filter) {
+        } else if (mode == 3u && kernel) {
             const int scale = projected_ref ? 1 : 2;
             const SvtAv2EighthPelMotionVector mv = {resolved->mv_x * scale, resolved->mv_y * scale};
-            error = svt_av2_inter_predict_eighth_regular(projected_ref ? projected_ref : work->reference,
-                plane, block, mv, prediction[plane], block->w);
+            error = kernel == SVT_AV2_INTER_KERNEL_SMOOTH ?
+                svt_av2_inter_predict_eighth_smooth(projected_ref ? projected_ref : work->reference,
+                    plane, block, mv, prediction[plane], block->w) :
+                svt_av2_inter_predict_eighth_regular(projected_ref ? projected_ref : work->reference,
+                    plane, block, mv, prediction[plane], block->w);
         } else if (projected_ref != NULL) {
             const SvtAv2EighthPelMotionVector mv = {resolved->mv_x, resolved->mv_y};
             error = svt_av2_inter_predict_eighth_sharp(projected_ref, plane, block, mv,
@@ -891,6 +1170,14 @@ static SvtAv2Error predict_with_motion(RdWork* work, uint32_t leaf, uint32_t mod
                     prediction[plane][i] = svt_av2_sample_load(bytes + i * step, work->source->bit_depth);
         }
         if (error != SVT_AV2_ERROR_NONE) return error;
+        if (mode == 3u && resolved->bawp && (!plane || resolved->bawp_chroma)) {
+            error = apply_bawp(work, block, resolved, plane, prediction[plane], step, &bawp_alpha);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+        }
+        if (mode == 3u && resolved->interintra) {
+            error = blend_interintra(work, leaf, block, plane, resolved->interintra, bytes, prediction[plane]);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+        }
         if (sad == NULL) continue;
         sad[plane] = 0u;
         for (uint32_t y = 0u; y < block->h; ++y) {
@@ -951,13 +1238,21 @@ static SvtAv2Error rank_modes(RdWork* work, uint32_t leaf,
     const SvtAv2BlockView blocks[3], uint8_t ranked[4], uint32_t* count, int partial) {
     uint64_t costs[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
     uint64_t y_costs[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    const int root_rect = work->video_rect == 6u && blocks[0].w != blocks[0].h &&
+        SVT_AV2_MAX(blocks[0].w, blocks[0].h) == 64u;
     *count = 0u;
     for (uint32_t mode = 0u; mode < 4u; ++mode) {
         if ((work->rank_intra_only && mode == 3u) || !legal_mode(work, leaf, mode)) continue;
-        if (mode==3u && work->mixed_inter_fine && work->secondary) {
+        if (mode == 3u && work->secondary && (work->mixed_inter_fine || root_rect)) {
             SvtAv2TileBlockMode resolved;
             const ProjectedModeResult state=resolve_projected_mode(work,leaf,mode,&resolved);
-            if (state==PROJECTED_MODE_EMPTY) continue;
+            if (state == PROJECTED_MODE_EMPTY) {
+                if (root_rect && work->fine_trace)
+                    fprintf(stderr, "root_rect_projection_reject hint=%u x=%u y=%u rank=%u\n",
+                        work->config->frame_header.order_hint, blocks[0].x, blocks[0].y,
+                        (work->long_mask >> leaf) & 1u);
+                continue;
+            }
             if (state==PROJECTED_MODE_ERROR) return SVT_AV2_ERROR_INVALID_STATE;
         }
         uint64_t sad[3];
@@ -1036,10 +1331,11 @@ static SvtAv2Error rdoq_rate(const RdWork* work, uint32_t plane,
             enc.trial = &context;
         }
     }
-    if (svt_av2_coeff_write_block_transform_ist(&enc, &pi, 0u, qcoeff, &neighbours,
+    if (svt_av2_coeff_write_block_tools(&enc, &pi, 0u, qcoeff, &neighbours,
         svt_av2_coeff_q_context(work->config->frame_header.base_q_idx), work->reference && mode == 3u,
         work->config->frame_header.reduced_tx_set, tx_type, mode,
-        work->config->frame_header.enable_intra_ist, 0u) != 0)
+        work->reference && mode == 3u ? work->config->frame_header.video_inter_ist != 0u :
+            work->config->frame_header.enable_intra_ist, 0u, 0u, work->config->frame_header.use_tcq, 0u, 0u) != 0)
         return SVT_AV2_ERROR_INVALID_STATE;
     *rate = enc.rate_q12;
     return SVT_AV2_ERROR_NONE;
@@ -1083,7 +1379,8 @@ static SvtAv2Error rdoq_propose(RdWork* work, uint32_t plane,
     const SvtAv2BlockView* block, size_t count, uint32_t tx_type, uint32_t mode) {
     SvtAv2QuantParams params;
     if (svt_av2_quant_params_init_matrix(&params, work->config->frame_header.base_q_idx,
-        block->w, block->h, work->source->bit_depth, rd_plane_qm(work,plane), work->config->frame_header.uv_delta_q) != SVT_AV2_QUANT_OK)
+        block->w, block->h, work->source->bit_depth, tx_type > SVT_AV2_TX_IDTX ? 0u : rd_plane_qm(work, plane),
+        work->config->frame_header.uv_delta_q) != SVT_AV2_QUANT_OK)
         return SVT_AV2_ERROR_INVALID_STATE;
     /* Restrict the scalar proposal to nearby conservative local changes;
      * the full-SB acceptance still uses the unchanged global lambda. */
@@ -1098,7 +1395,7 @@ static SvtAv2Error rdoq_propose(RdWork* work, uint32_t plane,
     SvtAv2TxSize tx;
     if (svt_av2_coeff_tx_size_from_dims(block->w, block->h, &tx) != SVT_AV2_COEFF_OK)
         return SVT_AV2_ERROR_INVALID_STATE;
-    const uint16_t* scan = svt_av2_coeff_scan_view(tx);
+    const uint16_t* scan = svt_av2_coeff_scan_for_type(tx, tx_type);
     if (!scan || svt_av2_coeff_coeff_count(tx) != count)
         return SVT_AV2_ERROR_INVALID_STATE;
     uint64_t error = 0u, rate, best_cost;
@@ -1120,7 +1417,8 @@ static SvtAv2Error rdoq_propose(RdWork* work, uint32_t plane,
         if (!entering && !coeff[c]) continue;
         if (inter || video_levels) {
             if (!entering) continue;
-            const unsigned limit = video_levels ? 64u : work->tail && work->tail->try_levels == 2 ? 32u : 8u;
+            const unsigned limit = video_levels ? work->tail->max_priced_levels :
+                work->tail && work->tail->try_levels == 2 ? 32u : 8u;
             if (++priced_levels > limit) break;
         }
         const int32_t sign = coeff[c] < 0 ? -1 : 1;
@@ -1188,6 +1486,12 @@ static SvtAv2Error rdoq_propose(RdWork* work, uint32_t plane,
  * plane, and immutable per-frame QP/bitdepth/quantizer state. Cache the initial
  * forward result before any RDOQ mutation. Hashing only selects a slot: all
  * scalar keys and every valid residual sample must match before reuse. */
+static uint32_t rd_kernel_type(const RdWork* work, uint32_t mode, uint32_t tx_type) {
+    if (mode == 3u && tx_type && tx_type != SVT_AV2_TX_IDTX && work->config->frame_header.enable_inter_ddt)
+        return tx_type | SVT_AV2_TX_INTER_DDT_FLAG;
+    return tx_type;
+}
+
 static SvtAv2Error forward_trial(RdWork* work, uint32_t plane,
     const SvtAv2BlockView* block, uint32_t tx_type, int* all_zero) {
 #if M6_TX_CACHE
@@ -1338,10 +1642,120 @@ static uint32_t rd_ist_mode(uint32_t mode, const SvtAv2BlockView* block, uint32_
     return svt_av2_ist_mode(svt_av2_intra_tx_mode(mode, block->w, block->h, mrl));
 }
 
+static void match_dc_parity(const SvtAv2QuantParams* params, const uint16_t* scan, uint32_t eob,
+    int32_t coeff, int32_t* quantized, int32_t* dequantized) {
+    const int parity = svt_av2_coeff_hidden_parity(quantized, scan, eob);
+    const int32_t old = quantized[0];
+    if (parity < 0 || ((uint32_t)old & 1u) == (uint32_t)parity) return;
+    const int direction = (old ? old : coeff) < 0 ? -1 : 1;
+    int32_t winner = old ? old - direction : direction;
+    int32_t dq = rdoq_dequant(params, winner, 0u, 0u);
+    if (old && abs(old) < svt_av2_coeff_max_level()) {
+        const int32_t farther = old + direction;
+        const int32_t far_dq = rdoq_dequant(params, farther, 0u, 0u);
+        if (abs(far_dq - coeff) < abs(dq - coeff)) {
+            winner = farther;
+            dq = far_dq;
+        }
+    }
+    quantized[0] = winner;
+    dequantized[0] = dq;
+}
+
+static int32_t tcq_dequant(const SvtAv2QuantParams* half_step, uint32_t pos, int sign,
+    uint32_t level, uint32_t state) {
+    const int32_t index = level ? (int32_t)(2u * level - ((state >> 1u) & 1u)) : 0;
+    return rdoq_dequant(half_step, sign * index, 0u, pos);
+}
+
+/* Limit each coefficient to the scalar level and its two neighbours.
+ * The proxy charges a significance bit, a sign and magnitude at lambda/8. */
+static void search_tcq_levels(const RdWork* work, const SvtAv2QuantParams* params,
+    const SvtAv2QuantParams* half_step, const uint16_t* scan, uint32_t eob,
+    const int32_t* coeff, int32_t* levels, uint32_t max_level) {
+    struct { uint8_t previous; int8_t change; } choices[1024][8];
+    uint64_t costs[8] = {0u, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    for (uint32_t i = eob; i-- > 0u;) {
+        const uint32_t pos = scan[i];
+        const int sign = levels[pos] < 0 ? -1 : 1;
+        const int32_t level = (int32_t)SVT_AV2_MIN((uint32_t)abs(levels[pos]), max_level);
+        levels[pos] = sign * level;
+        uint64_t next[8];
+        for (uint32_t s = 0u; s < 8u; ++s) next[s] = UINT64_MAX;
+        const int steps[3] = {0, -1, 1};
+        for (uint32_t j = 0u; j < (level ? 3u : 1u); ++j) {
+            const int32_t candidate = level + steps[j];
+            if (candidate < 0 || (uint32_t)candidate > max_level) continue;
+            uint32_t bits = candidate != 0;
+            for (uint32_t v = (uint32_t)candidate; v; v >>= 1u) ++bits;
+            const uint64_t rate = ((uint64_t)work->stats.lambda_q8 * bits + 1024u) >> 11u;
+            uint64_t branch[2];
+            for (uint32_t q = 0u; q < 2u; ++q) {
+                const int32_t recon = tcq_dequant(half_step, pos, sign, (uint32_t)candidate, q << 1u);
+                branch[q] = rate + rdoq_distortion(work, 0u, params, rdoq_error(coeff[pos], recon, 32u));
+            }
+            for (uint32_t s = 0u; s < 8u; ++s) {
+                if (costs[s] == UINT64_MAX) continue;
+                const uint32_t to = svt_av2_tcq_next_state(s, (uint32_t)candidate);
+                const uint64_t cost = costs[s] + branch[(s >> 1u) & 1u];
+                if (cost < next[to]) {
+                    next[to] = cost;
+                    choices[i][to].previous = (uint8_t)s;
+                    choices[i][to].change = (int8_t)steps[j];
+                }
+            }
+        }
+        memcpy(costs, next, sizeof(costs));
+    }
+    uint32_t state = 0u;
+    for (uint32_t s = 1u; s < 8u; ++s)
+        if (costs[s] < costs[state]) state = s;
+    for (uint32_t i = 0u; i < eob; ++i) {
+        int32_t* level = levels + scan[i];
+        *level += *level < 0 ? -choices[i][state].change : choices[i][state].change;
+        state = choices[i][state].previous;
+    }
+}
+
+/* Reuse the scalar quantizer's support. The greedy variant may move a
+ * nonzero level one step either way, using the current trellis state. */
+static void quantize_tcq(const RdWork* work, const SvtAv2QuantParams* params, const uint16_t* scan,
+    size_t count, const int32_t* coeff, int32_t* q, int32_t* dq, uint32_t search) {
+    SvtAv2QuantParams half_step = *params;
+    ++half_step.tx_scale;
+    const uint32_t max_level = (uint32_t)svt_av2_coeff_max_level() >> 1u;
+    const uint32_t eob = svt_av2_coeff_find_eob(q, scan, count);
+    if (search == 2u && eob)
+        search_tcq_levels(work, params, &half_step, scan, eob, coeff, q, max_level);
+    uint32_t state = 0u;
+    for (uint32_t i = eob; i-- > 0u;) {
+        const uint32_t pos = scan[i];
+        const int sign = q[pos] < 0 ? -1 : 1;
+        uint32_t level = SVT_AV2_MIN((uint32_t)abs(q[pos]), max_level);
+        int32_t chosen = tcq_dequant(&half_step, pos, sign, level, state);
+        if (search == 1u && level) {
+            const uint32_t lo = level - 1u, hi = SVT_AV2_MIN(max_level, level + 1u);
+            const int32_t down = tcq_dequant(&half_step, pos, sign, lo, state);
+            const int32_t up = tcq_dequant(&half_step, pos, sign, hi, state);
+            if (abs(down - coeff[pos]) < abs(chosen - coeff[pos])) {
+                level = lo;
+                chosen = down;
+            }
+            if (abs(up - coeff[pos]) < abs(chosen - coeff[pos])) {
+                level = hi;
+                chosen = up;
+            }
+        }
+        q[pos] = sign * (int32_t)level;
+        dq[pos] = chosen;
+        state = svt_av2_tcq_next_state(state, level);
+    }
+}
+
 /* The primary-forward cache is shared with the identity arm. Keep the
  * replacement separate until its quantized EOB can actually signal IST. */
 static SvtAv2Error quantize_ist(RdWork* work, const SvtAv2BlockView* b, uint32_t primary,
-    uint32_t mode, uint32_t code, uint8_t* coded) {
+    uint32_t mode, uint32_t code, uint32_t minimum_eob, uint8_t* coded) {
     SvtAv2TxSize size;
     uint16_t scan[1024];
     int32_t coeff[1024], qcoeff[1024], dqcoeff[1024];
@@ -1360,7 +1774,12 @@ static SvtAv2Error quantize_ist(RdWork* work, const SvtAv2BlockView* b, uint32_t
     if (svt_av2_quantize_block(&params, coeff, qcoeff, dqcoeff, count, 0,
             svt_av2_tx_log_scale(b->w, b->h)) != SVT_AV2_QUANT_OK)
         return SVT_AV2_ERROR_UNSUPPORTED;
-    if (svt_av2_coeff_find_eob(qcoeff, scan, count) <= 1u) return SVT_AV2_ERROR_NONE;
+    if (work->config->frame_header.use_tcq)
+        quantize_tcq(work, &params, scan, count, coeff, qcoeff, dqcoeff, work->config->tcq_search);
+    const uint32_t eob = svt_av2_coeff_find_eob(qcoeff, scan, count);
+    if (eob < minimum_eob) return SVT_AV2_ERROR_NONE;
+    if (work->config->frame_header.allow_parity_hiding && eob > 4u)
+        match_dc_parity(&params, scan, eob, coeff[0], qcoeff, dqcoeff);
     svt_av2_intra_ist_transform(dqcoeff, scan, b->w, b->h, depth, mode, primary, code, 1);
     memcpy(work->scratch->qcoeff, qcoeff, count * sizeof(*qcoeff));
     memcpy(work->scratch->dqcoeff, dqcoeff, count * sizeof(*dqcoeff));
@@ -1368,10 +1787,68 @@ static SvtAv2Error quantize_ist(RdWork* work, const SvtAv2BlockView* b, uint32_t
     return SVT_AV2_ERROR_NONE;
 }
 
+static void rotate_chroma(int32_t* u, int32_t* v, size_t count, uint32_t type,
+    uint32_t depth, int inverse) {
+    static const int weights[6][2] = {{181,181},{222,128},{128,222},{181,-181},{222,-128},{128,-222}};
+    const int a = weights[type - 1u][0], b = inverse ? -weights[type - 1u][1] : weights[type - 1u][1];
+    const int32_t bound = 1 << (7u + depth);
+    for (size_t i = 0u; i < count; ++i) {
+        const int64_t sum_u = (int64_t)a * u[i] + (int64_t)b * v[i];
+        const int64_t sum_v = (int64_t)a * v[i] - (int64_t)b * u[i];
+        const int64_t rounded_u = sum_u < 0 ? -((-sum_u + 128) >> 8) : (sum_u + 128) >> 8;
+        const int64_t rounded_v = sum_v < 0 ? -((-sum_v + 128) >> 8) : (sum_v + 128) >> 8;
+        u[i] = rounded_u < -bound ? -bound : rounded_u >= bound ? bound - 1 : (int32_t)rounded_u;
+        v[i] = rounded_v < -bound ? -bound : rounded_v >= bound ? bound - 1 : (int32_t)rounded_v;
+    }
+}
+
+static SvtAv2Error quantize_cctx(RdWork* work, const SvtAv2BlockView blocks[3], uint8_t type, uint8_t* coded) {
+    const uint32_t depth = work->source->bit_depth;
+    const uint32_t step = depth > 8u ? 2u : 1u;
+    const size_t count = (size_t)SVT_AV2_MIN(blocks[1].w, 32u) * SVT_AV2_MIN(blocks[1].h, 32u);
+    int32_t coeff[2][1024];
+    for (uint32_t plane = 1u; plane < 3u; ++plane) {
+        const SvtAv2BlockView* b = blocks + plane;
+        for (uint32_t y = 0u; y < b->h; ++y) {
+            const uint8_t* src = work->source->planes[plane] +
+                (size_t)(b->y + y) * work->source->strides[plane] + (size_t)b->x * step;
+            int16_t* residual = work->scratch->residual + (size_t)y * work->scratch->stride;
+            for (uint32_t x = 0u; x < b->w; ++x)
+                residual[x] = (int16_t)((int)svt_av2_sample_load(src + x * step, depth) -
+                    work->prediction[plane][(size_t)y * b->w + x]);
+        }
+        int all_zero;
+        const SvtAv2Error error = forward_trial(work, plane, b, 0u, &all_zero);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        memcpy(coeff[plane - 1u], work->scratch->coeff, count * sizeof(int32_t));
+    }
+    rotate_chroma(coeff[0], coeff[1], count, type, depth, 0);
+    for (uint32_t plane = 1u; plane < 3u; ++plane) {
+        const SvtAv2BlockView* b = blocks + plane;
+        SvtAv2QuantParams params;
+        if (svt_av2_quant_params_init_matrix(&params, work->config->frame_header.base_q_idx,
+            b->w, b->h, depth, rd_plane_qm(work, plane), work->config->frame_header.uv_delta_q) != SVT_AV2_QUANT_OK)
+            return SVT_AV2_ERROR_INVALID_STATE;
+        params.matrix_rounding = work->config->matrix_rounding;
+        params.avm_fp_round = work->config->avm_fp_round;
+        if (svt_av2_quantize_block(&params, coeff[plane - 1u], work->cctx_qcoeff[plane - 1u],
+            work->cctx_dqcoeff[plane - 1u], count, (int)plane, svt_av2_tx_log_scale(b->w, b->h)) != SVT_AV2_QUANT_OK)
+            return SVT_AV2_ERROR_UNSUPPORTED;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (!work->cctx_qcoeff[0][i]) continue;
+        rotate_chroma(work->cctx_dqcoeff[0], work->cctx_dqcoeff[1], count, type, depth, 1);
+        *coded = type;
+        break;
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
 #if SVT_AV2_INTER_PIXEL_REUSE
 static int rd_inter_pixel_bucket(const RdWork* work, uint32_t leaf, const SvtAv2BlockView* y) {
     const SvtAv2BlockView* sb = &work->region[0];
-    if (sb->w != 64u || sb->h != 64u || y->w != y->h || work->uv_y_cache || work->tx_types[leaf] ||
+    if (sb->w != 64u || sb->h != 64u || y->w != y->h || work->uv_y_cache ||
+        work->tx_types[leaf] || work->ist[leaf] || work->cctx_type[leaf] || work->interintra_type[leaf] ||
         work->uv_ids[leaf] || work->mrl[leaf] || work->mhccp[leaf] || work->cfl_explicit[leaf] ||
         work->cfl_alpha_idx[leaf] || work->cfl_alpha_signs[leaf] || work->coeff_policy ||
         (leaf < 4u && (work->inter_skip_mask & (1u << leaf)))) return -1;
@@ -1387,7 +1864,12 @@ static const RdInterPixelEntry* rd_inter_pixel_find(const RdInterPixelMemo* memo
     for (uint32_t i = 0u; i < memo->used[bucket]; ++i) {
         const RdInterPixelEntry* e = &memo->entries[bucket][i];
         if (e->mode.mv_x == key->mv_x && e->mode.mv_y == key->mv_y &&
-            e->mode.reference_rank == key->reference_rank && (key->reference_rank != 2u ||
+            e->mode.reference_rank == key->reference_rank &&
+            e->mode.global_motion == key->global_motion &&
+            e->mode.skip_mode == key->skip_mode &&
+            e->mode.interpolation_flip == key->interpolation_flip && e->mode.cwp_index == key->cwp_index &&
+            e->mode.blend_mask == key->blend_mask &&
+            (key->reference_rank != 2u ||
             (e->mode.second_x == key->second_x && e->mode.second_y == key->second_y))) return e;
     }
     return NULL;
@@ -1450,6 +1932,69 @@ static uint32_t intra_weak_eob(const int32_t* qcoeff, uint32_t width, uint32_t h
 }
 #endif
 
+static uint64_t reconstruction_sse(const RdWork* work, const SvtAv2BlockView* b,
+        uint32_t plane, const uint8_t* destination, uint32_t step) {
+    if (!plane && work->detail_rd == 2)
+        return svt_av2_contrast_distortion(work->source, work->recon, b);
+    uint64_t sse = 0u;
+    for (uint32_t y = 0u; y < b->h; ++y) {
+        const uint8_t* src = work->source->planes[plane] +
+            (size_t)(b->y + y) * work->source->strides[plane] + (size_t)b->x * step;
+        const uint8_t* rec = destination + (size_t)y * work->recon->strides[plane];
+        for (uint32_t x = 0u; x < b->w; ++x) {
+            const int diff = (int)svt_av2_sample_load(src + x * step, work->source->bit_depth) -
+                (int)svt_av2_sample_load(rec + x * step, work->recon->bit_depth);
+            sse += (uint64_t)(diff * diff);
+        }
+    }
+    return sse + (!plane && work->detail_rd == 1 ? detail_error(work, b) : 0u);
+}
+
+/* Use the coding block's prediction for every smaller transform. Pack the
+ * four or two coefficient grids in tile order without expanding the buffer. */
+static SvtAv2Error reconstruct_partitioned_luma(RdWork* work, uint32_t leaf,
+        const SvtAv2BlockView* block, uint8_t* destination, uint32_t step) {
+    const uint32_t part = work->tx_partition[leaf];
+    const uint32_t txw = block->w >> (part != SVT_AV2_TX_PART_HORZ);
+    const uint32_t txh = block->h >> (part != SVT_AV2_TX_PART_VERT);
+    const uint32_t stride = work->scratch->stride;
+    const uint32_t count = txw * txh;
+    const size_t first = work->coeff_count;
+    if (block->w * block->h > RD_MAX_COEFFS - first) return SVT_AV2_ERROR_INVALID_STATE;
+    for (uint32_t row = 0u; row < block->h; row += txh) {
+        for (uint32_t col = 0u; col < block->w; col += txw) {
+            /* Raster traversal visits each input region before its rows can
+             * be overwritten by reuse of the top-left scratch area. */
+            for (uint32_t y = 0u; y < txh; ++y) {
+                int16_t* dst = work->scratch->residual + (size_t)y * stride;
+                const int16_t* src = work->scratch->residual + (size_t)(row + y) * stride + col;
+                memmove(dst, src, txw * sizeof(*dst));
+            }
+            uint8_t* pred = destination + (size_t)row * work->recon->strides[0] + col * step;
+            const SvtAv2BlockView tx = {block->x + col, block->y + row, txw, txh, pred};
+            int all_zero;
+            SvtAv2Error error = forward_trial(work, 0u, &tx, 0u, &all_zero);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            if (!all_zero && work->tail && (work->tail->apply_levels & 1u)) {
+                error = rdoq_propose(work, 0u, &tx, count, 0u, 3u);
+                if (error != SVT_AV2_ERROR_NONE) return error;
+            }
+            error = work->config->transform.inverse(work->config->transform.user, 0u, txw, txh,
+                work->scratch->dqcoeff, stride, work->scratch->inverse_residual);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            error = svt_av2_recon_write_block(work->recon, 0u, &tx, pred, work->recon->strides[0],
+                work->scratch->inverse_residual, stride);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            memcpy(work->coeffs + work->coeff_count, work->scratch->qcoeff, count * sizeof(int32_t));
+            work->coeff_count += count;
+        }
+    }
+    work->blocks[leaf * 3u] = (SvtAv2TileCoeffBlock){
+        .plane = 0u, .x = block->x, .y = block->y, .width = block->w, .height = block->h,
+        .qcoeff = work->coeffs + first, .tx_partition = (uint8_t)part};
+    return SVT_AV2_ERROR_NONE;
+}
+
 static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t mode,
     const SvtAv2BlockView blocks[3], uint64_t sse[3], uint32_t planes) {
     SvtAv2TileBlockMode* resolved = &work->modes[leaf];
@@ -1459,6 +2004,7 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
     int bucket = -1;
     uint64_t before[3];
     if (mode == 3u && planes == 3u && work->inter_pixel != NULL && !work->inter_skip_mask &&
+        !work->tx_partition[leaf] && !resolved->bawp &&
         !(work->tail && work->tail->apply_levels) &&
         (work->tail == NULL || leaf >= INTER_FINE_MAX_LEAVES ||
          !((work->tail->mask | work->tail->zero_mask) & (UINT64_C(7) << (3u * leaf)))))
@@ -1478,6 +2024,11 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
     if (work->inter_skip_mask && leaf < INTER_FINE_MAX_LEAVES && (work->inter_skip_mask & (1u << leaf))) {
         if (mode != 3u || planes != 3u) return SVT_AV2_ERROR_INVALID_STATE;
         return reconstruct_inter_zero(work, leaf, blocks, sse);
+    }
+    uint8_t cctx = 0u;
+    if (mode == 3u && planes == 3u && work->cctx_type[leaf]) {
+        error = quantize_cctx(work, blocks, work->cctx_type[leaf], &cctx);
+        if (error != SVT_AV2_ERROR_NONE) return error;
     }
     for (uint32_t plane = 0u; plane < planes; ++plane) {
         const SvtAv2BlockView* block = &blocks[plane];
@@ -1544,11 +2095,22 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
                     work->recon->bit_depth, prediction);
             }
         }
+        if (plane == 0u && work->tx_partition[leaf]) {
+            error = reconstruct_partitioned_luma(work, leaf, block, destination, step);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            sse[0] += reconstruction_sse(work, block, 0u, destination, step);
+            continue;
+        }
         uint32_t tx_type = plane == 0u ? work->tx_types[leaf] : 0u;
         int all_zero = 0;
-        error = forward_trial(work,plane,block,tx_type,&all_zero);
+        error = forward_trial(work, plane, block, rd_kernel_type(work, mode, tx_type), &all_zero);
         if (error != SVT_AV2_ERROR_NONE) return error;
-        if (tx_type != 0u) {
+        if (tx_type == SVT_AV2_TX_IDTX && all_zero) {
+            /* An empty luma block has no type symbol. */
+            tx_type = 0u;
+            error = forward_trial(work, plane, block, tx_type, &all_zero);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+        } else if (tx_type != 0u && mode != 3u) {
             uint16_t scan[256];
             SvtAv2TxSize size;
             if (svt_av2_coeff_tx_size_from_dims(block->w, block->h, &size) != SVT_AV2_COEFF_OK ||
@@ -1560,6 +2122,20 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
                 error = forward_trial(work,plane,block,0u,&all_zero);
                 if (error != SVT_AV2_ERROR_NONE) return error;
             }
+        }
+        SvtAv2QuantParams tcq_params;
+        const uint16_t* tcq_scan = NULL;
+        if (plane == 0u && work->config->frame_header.use_tcq && tx_type <= SVT_AV2_TX_IDTX && !all_zero) {
+            SvtAv2TxSize size;
+            if (svt_av2_coeff_tx_size_from_dims(block->w, block->h, &size) != SVT_AV2_COEFF_OK ||
+                svt_av2_quant_params_init_matrix(&tcq_params, work->config->frame_header.base_q_idx,
+                    block->w, block->h, work->source->bit_depth, tx_type >= SVT_AV2_TX_IDTX ? 0u : rd_plane_qm(work, plane),
+                    work->config->frame_header.uv_delta_q) != SVT_AV2_QUANT_OK)
+                return SVT_AV2_ERROR_INVALID_STATE;
+            tcq_scan = svt_av2_coeff_scan_for_type(size, tx_type);
+            if (work->config->tcq_search)
+                quantize_tcq(work, &tcq_params, tcq_scan, count, work->scratch->coeff,
+                    work->scratch->qcoeff, work->scratch->dqcoeff, work->config->tcq_search);
         }
         const uint32_t policy = leaf < 4u ? (work->coeff_policy >> (3u * leaf + plane)) & 1u : 0u;
         if (policy != 0u) {
@@ -1613,7 +2189,8 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
                     work->scratch->dqcoeff, count, (int)plane) != SVT_AV2_QUANT_OK)
                 return SVT_AV2_ERROR_INVALID_STATE;
         }
-        if (work->tail && (work->tail->apply_levels & (1u<<plane)) && (mode == 3u || work->tail->try_levels >= 3) && !all_zero) {
+        if (work->tail && (work->tail->apply_levels & (1u<<plane)) && (mode == 3u || work->tail->try_levels >= 3) &&
+            tx_type != SVT_AV2_TX_IDTX && !all_zero) {
             error = rdoq_propose(work, plane, block, count, tx_type, mode);
             if (error != SVT_AV2_ERROR_NONE) return error;
         }
@@ -1625,8 +2202,20 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
             (work->tail->mask & (UINT64_C(1) << rdoq_block))) {
             if (mode != 3u || tx_type != 0u || !work->tail->counts[rdoq_block])
                 return SVT_AV2_ERROR_INVALID_STATE;
-            for (uint32_t i = 0u; i < work->tail->counts[rdoq_block]; ++i) {
-                const uint32_t pos = work->tail->positions[rdoq_block][i];
+            const uint16_t* positions = work->tail->positions[rdoq_block];
+            uint32_t edits = work->tail->counts[rdoq_block];
+            uint16_t causal_positions[SVT_AV2_INTER_TAIL_MAX];
+            if (resolved->interintra || resolved->bawp) {
+                /* Earlier tail edits can change the neighbour pixels used by this predictor. */
+                SvtAv2TxSize size;
+                if (svt_av2_coeff_tx_size_from_dims(block->w, block->h, &size) != SVT_AV2_COEFF_OK)
+                    return SVT_AV2_ERROR_INVALID_STATE;
+                positions = causal_positions;
+                edits = svt_av2_inter_tail_positions(work->scratch->qcoeff, svt_av2_coeff_scan_view(size),
+                    (uint32_t)count, causal_positions);
+            }
+            for (uint32_t i = 0u; i < edits; ++i) {
+                const uint32_t pos = positions[i];
                 if (pos >= count || (work->scratch->qcoeff[pos] != 1 && work->scratch->qcoeff[pos] != -1))
                     return SVT_AV2_ERROR_INVALID_STATE;
                 /* Native no-qmatrix dequant is elementwise; zero level maps
@@ -1648,15 +2237,41 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
             work->intra_eob_edits += edits;
         }
 #endif
+        if (tcq_scan)
+            quantize_tcq(work, &tcq_params, tcq_scan, count, work->scratch->coeff,
+                work->scratch->qcoeff, work->scratch->dqcoeff, 0u);
+        if (plane == 0u && work->config->frame_header.allow_parity_hiding &&
+            tx_type != SVT_AV2_TX_IDTX && !all_zero) {
+            SvtAv2TxSize size;
+            if (svt_av2_coeff_tx_size_from_dims(block->w, block->h, &size) != SVT_AV2_COEFF_OK)
+                return SVT_AV2_ERROR_INVALID_STATE;
+            const uint16_t* scan = svt_av2_coeff_scan_for_type(size, tx_type);
+            const uint32_t eob = svt_av2_coeff_find_eob(work->scratch->qcoeff, scan, count);
+            if (eob > 4u) {
+                SvtAv2QuantParams params;
+                if (svt_av2_quant_params_init_matrix(&params, work->config->frame_header.base_q_idx,
+                    block->w, block->h, work->source->bit_depth, tx_type > SVT_AV2_TX_IDTX ? 0u : rd_plane_qm(work, plane),
+                    work->config->frame_header.uv_delta_q) != SVT_AV2_QUANT_OK)
+                    return SVT_AV2_ERROR_INVALID_STATE;
+                match_dc_parity(&params, scan, eob, work->scratch->coeff[0],
+                    work->scratch->qcoeff, work->scratch->dqcoeff);
+            }
+        }
         uint8_t ist = 0u;
         if (plane == 0u && work->ist[leaf]) {
-            error = quantize_ist(work, block, tx_type, rd_ist_mode(mode, block, work->mrl[leaf]),
-                work->ist[leaf], &ist);
+            const uint32_t ist_mode = resolved->is_inter ? 0u : rd_ist_mode(mode, block, work->mrl[leaf]);
+            error = quantize_ist(work, block, tx_type, ist_mode, work->ist[leaf],
+                resolved->is_inter ? 4u : 2u, &ist);
             if (error != SVT_AV2_ERROR_NONE) return error;
+        }
+        if (plane && cctx) {
+            memcpy(work->scratch->qcoeff, work->cctx_qcoeff[plane - 1u], count * sizeof(int32_t));
+            memcpy(work->scratch->dqcoeff, work->cctx_dqcoeff[plane - 1u], count * sizeof(int32_t));
         }
         SVT_AV2_IP_START(profile_inverse);
         error = tx_type ? work->config->transform.inverse_type(work->config->transform.user, plane, block->w, block->h,
-            work->scratch->dqcoeff, work->scratch->stride, work->scratch->inverse_residual, tx_type) :
+            work->scratch->dqcoeff, work->scratch->stride, work->scratch->inverse_residual,
+            rd_kernel_type(work, mode, tx_type)) :
             work->config->transform.inverse(work->config->transform.user, plane, block->w, block->h,
             work->scratch->dqcoeff, work->scratch->stride, work->scratch->inverse_residual);
         SVT_AV2_IP_ADD(work->profile->inverse_path, profile_inverse);
@@ -1673,6 +2288,8 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
             work->uv_ids[leaf] : 0u);
         entry->tx_type = (uint8_t)tx_type;
         entry->ist = ist;
+        entry->tx_partition = SVT_AV2_TX_PART_NONE;
+        entry->cctx_type = plane == 1u ? cctx : 0u;
         entry->mrl = (uint8_t)(plane == 0u ? work->mrl[leaf] : 0u);
         entry->mhccp = (uint8_t)(plane == 0u ? work->mhccp[leaf] : 0u);
         entry->cfl_explicit = (uint8_t)(plane == 0u ? work->cfl_explicit[leaf] : 0u);
@@ -1681,18 +2298,7 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
         entry->qcoeff = work->coeffs + work->coeff_count;
         memcpy(work->coeffs + work->coeff_count, work->scratch->qcoeff, count * sizeof(int32_t));
         work->coeff_count += count;
-        if (!plane && work->detail_rd==2) sse[0]+=svt_av2_contrast_distortion(work->source,work->recon,block);
-        else for (uint32_t y = 0u; y < block->h; ++y) {
-            const uint8_t* src = work->source->planes[plane] +
-                (size_t)(block->y + y) * work->source->strides[plane] + (size_t)block->x * step;
-            const uint8_t* rec = destination + (size_t)y * work->recon->strides[plane];
-            for (uint32_t x = 0u; x < block->w; ++x) {
-                const int difference = (int)svt_av2_sample_load(src + x * step, work->source->bit_depth) -
-                    (int)svt_av2_sample_load(rec + x * step, work->recon->bit_depth);
-                sse[plane] += (uint64_t)(difference * difference);
-            }
-        }
-        if (work->detail_rd==1 && !plane) sse[0] += detail_error(work, block);
+        sse[plane] += reconstruction_sse(work, block, plane, destination, step);
         if (plane == 0u && work->uv_y_cache == 1u) {
             work->uv_y_blocks[leaf] = *entry;
             work->uv_y_offset[leaf] = work->uv_y_size;
@@ -1704,6 +2310,12 @@ static SvtAv2Error reconstruct_leaf_planes(RdWork* work, uint32_t leaf, uint32_t
                     ((size_t)(block->y - work->region[0].y + y) * 64u + block->x - work->region[0].x) * step,
                     destination + (size_t)y * work->recon->strides[0], (size_t)block->w * step);
         }
+    }
+    if (work->tx_partition[leaf]) {
+        SvtAv2TileCoeffBlock* luma = &work->blocks[leaf * 3u];
+        size_t k = (size_t)(luma->qcoeff - work->coeffs);
+        while (k < work->coeff_count && !work->coeffs[k]) ++k;
+        if (k == work->coeff_count) luma->tx_partition = SVT_AV2_TX_PART_NONE;
     }
 #if SVT_AV2_INTER_PIXEL_REUSE
     if (bucket >= 0) rd_inter_pixel_store(work, leaf, blocks, (uint32_t)bucket, before, sse, step);
@@ -1721,8 +2333,13 @@ static uint64_t path_hash(const RdWork* work) {
     for (uint32_t i = 0u; i < work->leaf_count; ++i) {
         hash = hash_word(hash, work->ids[i]);
         if (work->config->frame_header.enable_mrls) hash = hash_word(hash, work->mrl[i]);
-        if (work->config->transform_selection) hash = hash_word(hash, work->blocks[i * 3u].tx_type);
+        if (work->config->transform_selection || work->config->inter_idtx ||
+            work->config->inter_rect_tx || work->config->inter_square_tx)
+            hash = hash_word(hash, work->blocks[i * 3u].tx_type);
         if (work->blocks[i * 3u].ist) hash = hash_word(hash, work->blocks[i * 3u].ist);
+        if (work->blocks[i * 3u].tx_partition) hash = hash_word(hash, work->blocks[i * 3u].tx_partition);
+        if (work->cctx_type[i] && work->blocks[i * 3u + 1u].cctx_type)
+            hash = hash_word(hash, work->blocks[i * 3u + 1u].cctx_type);
         if (work->config->frame_header.m5_intra_modes >= 2u || work->config->frame_header.enable_cfl_intra)
             hash = hash_word(hash, work->uv_ids[i]);
         if (work->config->mhccp_search) hash = hash_word(hash, work->mhccp[i]);
@@ -1733,7 +2350,19 @@ static uint64_t path_hash(const RdWork* work) {
         }
         hash = hash_word(hash, (uint32_t)work->modes[i].mv_x);
         hash = hash_word(hash, (uint32_t)work->modes[i].mv_y);
+        if (work->modes[i].global_motion) hash = hash_word(hash, UINT32_C(0x474c4f42));
         if (work->secondary != NULL) hash = hash_word(hash, work->modes[i].reference_rank);
+        if (work->config->frame_header.switchable_filter && work->modes[i].is_inter)
+            hash = hash_word(hash, work->modes[i].interpolation_flip);
+        if (work->config->frame_header.skip_mode && work->modes[i].is_inter)
+            hash = hash_word(hash, work->modes[i].skip_mode);
+        if (work->modes[i].drl_index) hash = hash_word(hash, work->modes[i].drl_index);
+        if (work->modes[i].integer_mv) hash = hash_word(hash, work->modes[i].integer_mv);
+        if (work->modes[i].cwp_index) hash = hash_word(hash, work->modes[i].cwp_index);
+        if (work->modes[i].blend_mask) hash = hash_word(hash, work->modes[i].blend_mask);
+        if (work->modes[i].interintra) hash = hash_word(hash, work->modes[i].interintra);
+        if (work->modes[i].bawp) hash = hash_word(hash, work->modes[i].bawp);
+        if (work->modes[i].bawp_chroma) hash = hash_word(hash, work->modes[i].bawp_chroma);
         if (work->modes[i].reference_rank == 2u && (work->modes[i].second_x || work->modes[i].second_y)) {
             hash = hash_word(hash, (uint32_t)work->modes[i].second_x);
             hash = hash_word(hash, (uint32_t)work->modes[i].second_y);
@@ -1936,7 +2565,6 @@ static SvtAv2Error append_winner(RdWork* work) {
         output->blocks[output->block_count + i] = entry;
     }
     memcpy(output->modes + output->mode_count, work->modes, work->leaf_count * sizeof(*work->modes));
-
     memcpy(output->qcoeff + output->coeff_count, work->coeffs, work->coeff_count * sizeof(*work->coeffs));
     output->block_count += block_count; output->mode_count += work->leaf_count;
     output->coeff_count += work->coeff_count;
@@ -4119,6 +4747,8 @@ static SvtAv2Error quarter_mv_sad(RdWork* work, const SvtAv2BlockView* block,
 static SvtAv2Error refine_halfpel(RdWork* work, size_t sb, uint16_t decision,
     RdBasicChoice* best) {
     uint32_t policy = 0u;
+    const int quarter = work->config->frame_header.mv_half == 2u;
+    const int32_t quarter_limit = svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / 2;
     for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
         SvtAv2BlockView blocks[3];
         SvtAv2Error error = plane_blocks(work, leaf, blocks);
@@ -4126,7 +4756,6 @@ static SvtAv2Error refine_halfpel(RdWork* work, size_t sb, uint16_t decision,
         const SvtAv2MotionVector center = work->mvs[leaf];
         SvtAv2MotionVector shortlist[2] = {{0, 0}, {0, 0}};
         uint64_t order[2] = {UINT64_MAX, UINT64_MAX};
-        const int quarter = work->config->frame_header.mv_half == 2u;
         SvtAv2MotionVector anchor = center;
         uint64_t anchor_sad = UINT64_MAX;
         if (quarter) {
@@ -4140,6 +4769,8 @@ static SvtAv2Error refine_halfpel(RdWork* work, size_t sb, uint16_t decision,
                 for (int32_t dx = -1; dx <= 1; ++dx) {
                     if (!dx && !dy) continue;
                     const SvtAv2MotionVector mv = {origin.mv_x + dx * step, origin.mv_y + dy * step};
+                    if (quarter && (abs(mv.mv_x) > quarter_limit || abs(mv.mv_y) > quarter_limit))
+                        continue;
                     uint64_t luma_sad;
                     if (quarter) {
                         /* A larger SAD than the runner-up cannot enter either
@@ -4173,6 +4804,7 @@ static SvtAv2Error refine_halfpel(RdWork* work, size_t sb, uint16_t decision,
         uint32_t winner_policy = policy;
         for (uint32_t which = 0u; which < 2u; ++which) {
             const uint32_t rank = work->config->reverse_candidates ? 1u - which : which;
+            if (order[rank] == UINT64_MAX) continue;
             const uint32_t trial_policy = policy | ((rank + 1u) << (leaf * 2u));
             uint8_t ids[4];
             memcpy(ids, work->best_ids, work->leaf_count);
@@ -4307,7 +4939,7 @@ static SvtAv2Error refine_long_ref(RdWork* work, size_t sb, uint16_t decision,
         if (!rd_motion_predict(work, leaf, 0u, &last_pred) || !rd_motion_predict(work, leaf, 1u, &long_pred) ||
             !rd_snap_motion(work, (SvtAv2MotionVector){2 * work->mvs[leaf].mv_x, 2 * work->mvs[leaf].mv_y}, last_pred, &last))
             return SVT_AV2_ERROR_INVALID_STATE;
-        SvtAv2MotionVector seed[4] = {{0,0}, long_pred, {0,0}, {0,0}};
+        SvtAv2MotionVector seed[5] = {{0,0}, long_pred, {0,0}, {0,0}, {0,0}};
         if (!rd_snap_motion(work, seed[0], long_pred, &seed[0])) continue; /* Empty MVD lattice intersection. */
         const uint32_t* dist = work->config->frame_header.ref_distance;
         if (dist[0] > 8u || dist[1] > 8u) {
@@ -4328,6 +4960,13 @@ static SvtAv2Error refine_long_ref(RdWork* work, size_t sb, uint16_t decision,
         int have = 0;
         SvtAv2MotionVector selected = {0,0};
         unsigned seeds = 3u;
+        const SvtAv2GlobalMotion* global = &work->config->projected_motion[1];
+        if (global->zoom || global->tx || global->ty) {
+            SvtAv2MotionVector mv;
+            svt_av2_global_motion_vector(global, b->x, b->y, b->w, b->h, &mv.mv_x, &mv.mv_y);
+            if (rd_snap_motion(work, (SvtAv2MotionVector){2 * mv.mv_x, 2 * mv.mv_y}, long_pred, &mv))
+                seed[seeds++] = mv;
+        }
         if (work->coarse_long_hme && work->me_pyramid[2] && base) {
             SvtAv2MotionSearchResult integer;
             error = svt_av2_motion_estimate(work->source, work->secondary, b, &integer);
@@ -4414,11 +5053,13 @@ static SvtAv2Error fine_search_mv(RdWork* work, const SvtAv2BlockView* block,
     work->stats.motion_candidates += integer.candidates;
     SvtAv2MotionVector anchor = {4 * integer.mv.mv_x, 4 * integer.mv.mv_y};
     uint64_t anchor_sad = integer.sad + fine_mv_cost(work,anchor,parent,2u);
+    const int32_t quarter_limit = svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / 2;
     for (int32_t step = 2; step > 0; --step) {
         const SvtAv2MotionVector origin = anchor;
         for (int32_t y = -1; y <= 1; ++y) for (int32_t x = -1; x <= 1; ++x) {
             if (x == 0 && y == 0) continue;
             const SvtAv2MotionVector candidate = {origin.mv_x + step * x, origin.mv_y + step * y};
+            if (abs(candidate.mv_x) > quarter_limit || abs(candidate.mv_y) > quarter_limit) continue;
             uint64_t trial_sad;
             error = quarter_mv_sad(work, block, candidate, anchor_sad, &trial_sad);
             if (error != SVT_AV2_ERROR_NONE) return error;
@@ -4466,13 +5107,14 @@ static void fine_restore(RdWork* work, const InterFinePath* path) {
 
 /* Screen on the incumbent parent's actual Q3 lattice and selected reference.
  * Exact replay later resnaps every raw proposal against its own fine prefix. */
-static SvtAv2Error fine_search_projected(RdWork* work, const SvtAv2FrameBuffer* ref,
-    const SvtAv2BlockView* block, SvtAv2MotionVector parent, SvtAv2MotionVector* mv, uint64_t* sad) {
+static SvtAv2Error fine_search_projected_from(RdWork* work, const SvtAv2FrameBuffer* ref,
+    const SvtAv2BlockView* block, SvtAv2MotionVector parent, SvtAv2MotionVector* mv, uint64_t* sad, int start) {
     SvtAv2MotionSearchResult integer;
     SvtAv2Error error = svt_av2_motion_estimate(work->source, ref, block, &integer);
     if (error != SVT_AV2_ERROR_NONE) return error;
     if (work->me_pyramid[0]) rd_hierarchical_motion(work, ref, block, &integer);
-    if (work->wide_inter_me) svt_av2_motion_extend(work->source, ref, block, &integer);
+    if (work->wide_inter_me) svt_av2_motion_extend(work->source, ref, block,
+        svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / 8, &integer);
     work->stats.motion_candidates += integer.candidates;
     *mv = parent;
     error = projected_luma_sad(work, ref, block, parent, UINT64_MAX, sad);
@@ -4484,13 +5126,26 @@ static SvtAv2Error fine_search_projected(RdWork* work, const SvtAv2FrameBuffer* 
     error = projected_luma_sad(work, ref, block, anchor, UINT64_MAX, &cost);
     if (error != SVT_AV2_ERROR_NONE) return error;
     cost += fine_mv_cost(work,anchor,parent,1u);
+    const SvtAv2GlobalMotion* global = &work->config->projected_motion[ref == work->secondary];
+    if (cost && (global->zoom || global->tx || global->ty)) {
+        SvtAv2MotionVector mv;
+        svt_av2_global_motion_vector(global, block->x, block->y, block->w, block->h, &mv.mv_x, &mv.mv_y);
+        if (rd_snap_motion(work, (SvtAv2MotionVector){2 * mv.mv_x, 2 * mv.mv_y}, parent, &mv) &&
+            (mv.mv_x != anchor.mv_x || mv.mv_y != anchor.mv_y)) {
+            uint64_t trial;
+            error = projected_luma_sad(work, ref, block, mv, cost - 1u, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            trial += fine_mv_cost(work, mv, parent, 1u);
+            if (trial < cost) { cost = trial; anchor = mv; }
+        }
+    }
     if (work->hierarchical_inter_me) {
         /* Follow the inherited motion on its actual reference, in Q3 units.
          * Retain the zero-centered full search before subpixel refinement. */
         SvtAv2MotionVector center = parent;
         uint64_t best = *sad;
         static const int8_t diamond[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
-        for (int step = 64; step >= 8 && best; step /= 2) {
+        for (int step = start; step >= 8 && best; step /= 2) {
             const SvtAv2MotionVector origin = center;
             for (unsigned i = 0; i < 4 && best; ++i) {
                 const SvtAv2MotionVector desired = {origin.mv_x + step * diamond[i][0],
@@ -4524,6 +5179,11 @@ static SvtAv2Error fine_search_projected(RdWork* work, const SvtAv2FrameBuffer* 
     }
     if (cost < *sad) { *sad = cost; *mv = anchor; }
     return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error fine_search_projected(RdWork* work, const SvtAv2FrameBuffer* ref,
+    const SvtAv2BlockView* block, SvtAv2MotionVector parent, SvtAv2MotionVector* mv, uint64_t* sad) {
+    return fine_search_projected_from(work, ref, block, parent, mv, sad, 64);
 }
 
 static SvtAv2Error refine_inter_fine(RdWork* work, size_t sb, uint16_t* decision,
@@ -4578,7 +5238,7 @@ static SvtAv2Error refine_inter_fine(RdWork* work, size_t sb, uint16_t* decision
     uint64_t cell_sad[4][4] = {{0}};
     SvtAv2MotionVector fine_mv[4][4][4];
     const uint64_t min_sad = UINT64_C(32) * 32u * (2u << (work->source->bit_depth - 8u));
-    for (uint32_t pass = 0u; pass < (work->full_inter_fine ? 4u : 2u); ++pass) {
+    for (uint32_t pass = 0u; pass < work->fine_passes; ++pass) {
         uint32_t q = 0u;
         for (uint32_t i = 1u; i < 4u; ++i) if (coarse_sad[i] > coarse_sad[q]) q = i;
         if (coarse_sad[q] < min_sad) break;
@@ -4623,7 +5283,7 @@ static SvtAv2Error refine_inter_fine(RdWork* work, size_t sb, uint16_t* decision
      * A split still has to pay its full partition, MV and residual rate. */
     unsigned micro_q[21], micro_mask[21], micro = 0u;
     const uint64_t minimum = 256u*(3u << (work->source->bit_depth-8u));
-    for (unsigned q = 0; q < 4; ++q) {
+    for (unsigned q = 0; q < 4 && work->fine_min_size <= 8u; ++q) {
         unsigned first = 0, second = 0;
         uint64_t gains[4] = {0};
         for (unsigned cell = 0; cell < 4; ++cell) {
@@ -4760,11 +5420,10 @@ static SvtAv2Error refine_inter_fine(RdWork* work, size_t sb, uint16_t* decision
  * resolved afresh from raw seeds; never reuse a speculative entropy state. */
 static SvtAv2Error refine_inter_near(RdWork* work, size_t sb, uint16_t decision,
     RdBasicChoice* best) {
-    enum { max_trials = 2 };
     const int projected = work->secondary != NULL;
     const int32_t limit = svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / (projected ? 1 : 2);
     uint32_t tried = 0u, won = 0u;
-    for (uint32_t leaf = 0u; leaf < work->leaf_count && tried < max_trials; ++leaf) {
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && tried < work->near_limit; ++leaf) {
         SvtAv2TileBlockMode incumbent;
         if (!rd_inter_mode(work, leaf, work->best_ids[leaf], &incumbent))
             return SVT_AV2_ERROR_INVALID_STATE;
@@ -4849,7 +5508,8 @@ static SvtAv2Error refine_inter_skip(RdWork* work, size_t sb, uint16_t decision,
     for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
         error = extend_prefix(work, leaf);
         if (error != SVT_AV2_ERROR_NONE) break;
-        if (work->late_inter_skip && work->best_ids[leaf] != 3u) continue;
+        if (work->late_inter_skip == 1 && work->best_ids[leaf] != 3u) continue;
+        if (!legal_mode(work, leaf, 3u)) continue;
         uint8_t ids[INTER_FINE_MAX_LEAVES];
         memcpy(ids, work->best_ids, work->leaf_count);
         ids[leaf] = 3u;
@@ -5026,7 +5686,7 @@ static SvtAv2Error refine_inter_tail(RdWork* work, size_t sb, uint16_t decision,
     const uint64_t candidates[2] = {masks[0], masks[0] | masks[1]};
     if (!candidates[1] && !sparse_planes[0] && !sparse_planes[1]) return SVT_AV2_ERROR_NONE;
     const uint64_t original_rate = best->rate;
-    const uint64_t lambda = (work->stats.lambda_q8 + 2u) >> 2u;
+    const uint64_t lambda = ((uint64_t)work->stats.lambda_q8 * t->trim_lambda_percent + 50u) / 100u;
     uint64_t best_j;
     SvtAv2Error error = svt_av2_rd_cost(best->distortion, lambda, best->rate, &best_j);
     if (error != SVT_AV2_ERROR_NONE) return error;
@@ -5108,6 +5768,634 @@ static SvtAv2Error replay_sb_choice(RdWork* work,size_t sb,uint16_t decision,RdB
     return svt_av2_rd_cost(trial->distortion,work->stats.lambda_q8,trial->rate,&trial->cost);
 }
 
+/* SVT-AV1 offers NEAREST independently of ME and compares the parent
+ * against coded children. Use the AV2 DRL0 predictor of each causal prefix
+ * and rate both trees with the live tile CDF, including the residual choice. */
+static SvtAv2Error refine_mvp_trees(RdWork* work, size_t sb, uint16_t* decision, RdBasicChoice* best) {
+    InterFinePath winner;
+    fine_save(&winner, work, *decision, work->best_ids);
+    SvtAv2TileBlockMode winner_modes[INTER_FINE_MAX_LEAVES];
+    memcpy(winner_modes, work->modes, winner.count * sizeof(*winner_modes));
+    uint32_t winner_skip = work->inter_skip_mask;
+    uint32_t winner_compound = work->compound_mask, winner_near = work->near_compound_mask;
+    uint32_t winner_new = work->new_compound_mask, winner_skip_mode = work->skip_mode_mask;
+    const int projected = work->secondary != NULL;
+    const uint32_t kinds = !work->mvp_tree_pair || !projected ? 1u :
+        work->config->frame_header.compound_average == 2u ? 3u : 2u;
+    const int32_t limit = svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / (projected ? 1 : 2);
+    const uint64_t mvp_id = UINT64_C(1) << 49u;
+    const uint64_t camera_id = UINT64_C(1) << 54u;
+    int winner_global = work->static_global, winner_pair_warp = 0;
+    for (uint16_t plan = 0u; plan <= work->config->partition_selection; ++plan) {
+        work->output->decisions[sb] = plan;
+        work->leaf_count = work->long_mask = work->q3_seed_mask = 0u;
+        SvtAv2Error error = svt_av2_partition_traverse_sb_plan(&work->geometry, sb,
+            work->output->decisions, work->output->decision_count, collect_leaf, work);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        const uint32_t all = (1u << work->leaf_count) - 1u;
+        SvtAv2TileBlockMode camera_mode;
+        const int camera_skip = !plan && work->config->frame_header.camera_skip == 2u &&
+            svt_av2_tile_rate_camera_skip(work->rate, work->leaves, &camera_mode);
+        /* The split search can retain moving leaves without ever pricing
+         * an unsplit, implicitly warped pair on the same entropy prefix. */
+        const int try_pair_warp = !plan && work->camera_pair_tree;
+        const uint32_t pair_warp_kind = kinds + (uint32_t)(camera_skip || work->camera_root_rd);
+        for (uint32_t kind = 0u; kind < pair_warp_kind + (uint32_t)try_pair_warp; ++kind) {
+            const int paired_skip = camera_skip && kind == kinds;
+            const int pair_warp = try_pair_warp && kind == pair_warp_kind;
+            const int global = pair_warp || (work->camera_root_rd && kind == kinds);
+            const int compound = kind == 2u || paired_skip;
+            work->static_global = global;
+            work->long_mask = kind == 1u ? all : 0u;
+            work->q3_seed_mask = projected && !compound ? all : 0u;
+            work->compound_mask = work->near_compound_mask = compound ? all : 0u;
+            work->new_compound_mask = work->skip_mode_mask = 0u;
+            uint32_t leaf = 0u;
+            int can_skip = compound && work->config->frame_header.skip_mode;
+            for (; leaf < work->leaf_count; ++leaf) {
+                SvtAv2TileBlockMode mode;
+                if (paired_skip) {
+                    mode = camera_mode;
+                    if (abs(mode.second_x) > limit || abs(mode.second_y) > limit) break;
+                } else if (compound) {
+                    if (!near_compound_mode(work, leaf, &mode)) return SVT_AV2_ERROR_INVALID_STATE;
+                    if (abs(mode.second_x) > limit || abs(mode.second_y) > limit) break;
+                } else if (global) {
+                    const SvtAv2BlockView* block = &work->leaves[leaf];
+                    const uint32_t min_warp = work->source->chroma_format == SVT_AV2_CHROMA_420 ? 16u : 8u;
+                    /* The ordinary plane warp uses 8x8 tiles on each plane. */
+                    if (!projected && (block->w < min_warp || block->h < min_warp)) break;
+                    if (!rd_inter_mode(work, leaf, 3u, &mode)) return SVT_AV2_ERROR_INVALID_STATE;
+                } else {
+                    SvtAv2MotionVector pred;
+                    if (!rd_motion_predict(work, leaf, kind, &pred)) return SVT_AV2_ERROR_INVALID_STATE;
+                    mode = (SvtAv2TileBlockMode){1u, pred.mv_x, pred.mv_y, (uint8_t)kind, 0, 0};
+                }
+                if (abs(mode.mv_x) > limit || abs(mode.mv_y) > limit) break;
+                if (can_skip && !paired_skip) {
+                    SvtAv2MotionCell cells[INTER_FINE_MAX_LEAVES];
+                    const SvtAv2MotionPrefix prefix = rd_motion_prefix(work, leaf, cells);
+                    can_skip = svt_av2_tile_rate_skip_matches(work->rate, &work->leaves[leaf], &prefix, &mode);
+                }
+                work->best_ids[leaf] = 3u;
+                work->q3_seed[leaf] = (SvtAv2MotionVector){mode.mv_x, mode.mv_y};
+                work->mvs[leaf] = projected ? (SvtAv2MotionVector){mode.mv_x / 2, mode.mv_y / 2} :
+                    work->q3_seed[leaf];
+                work->modes[leaf] = mode;
+            }
+            if (leaf != work->leaf_count) continue;
+            /* Try the paired skip independently of the incumbent geometry.
+             * The hidden root uses the existing warp with or without residual. */
+            const uint32_t first = paired_skip ? 2u : 0u;
+            const uint32_t last = paired_skip ? 3u : work->mvp_tree_rd + (uint32_t)can_skip;
+            for (uint32_t residual = first; residual < last; ++residual) {
+                work->inter_skip_mask = residual ? all : 0u;
+                work->skip_mode_mask = residual == 2u ? all : 0u;
+                RdBasicChoice trial = {0};
+                trial.id = mvp_id | ((paired_skip || global) ? camera_id : 0u) |
+                    (6u * kind + 3u * plan + residual);
+                error = replay_sb_choice(work, sb, plan, &trial);
+                if (pair_warp && error == SVT_AV2_ERROR_INVALID_STATE) continue;
+                if (error != SVT_AV2_ERROR_NONE) return error;
+                ++work->stats.candidate_count;
+                ++work->mvp_tree_trials;
+                if (work->config->candidate_hook)
+                    work->config->candidate_hook(work->config->candidate_hook_user, sb, trial.id,
+                        trial.distortion, trial.rate, trial.cost, 0);
+                if (trial.cost < best->cost) {
+                    *best = trial;
+                    fine_save(&winner, work, plan, work->best_ids);
+                    memcpy(winner_modes, work->modes, leaf * sizeof(*winner_modes));
+                    winner_skip = work->inter_skip_mask;
+                    winner_compound = work->compound_mask;
+                    winner_near = work->near_compound_mask;
+                    winner_new = work->new_compound_mask;
+                    winner_skip_mode = work->skip_mode_mask;
+                    winner_global = global;
+                    winner_pair_warp = pair_warp;
+                }
+            }
+        }
+    }
+    work->static_global = winner_global;
+    work->camera_pair_tree_wins += (uint32_t)winner_pair_warp;
+    work->camera_rd_wins += (best->id & (mvp_id | camera_id)) == (mvp_id | camera_id);
+    if (best->id & mvp_id) {
+        ++work->mvp_tree_wins[winner.decision][winner_skip != 0u];
+        work->mvp_tree_pair_wins += winner_compound != 0u;
+        work->mvp_tree_skip_mode_wins += winner_skip_mode != 0u;
+    }
+    work->inter_skip_mask = winner_skip;
+    work->compound_mask = winner_compound;
+    work->near_compound_mask = winner_near;
+    work->new_compound_mask = winner_new;
+    work->skip_mode_mask = winner_skip_mode;
+    work->output->decisions[sb] = *decision = winner.decision;
+    fine_restore(work, &winner);
+    memcpy(work->modes, winner_modes, winner.count * sizeof(*winner_modes));
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+/* Keep the selected geometry and motion, and price the new predictor,
+ * residual and filter symbol against the live SB entry state. */
+static SvtAv2Error refine_interpolation(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t first = work->config->inter_smooth_search == 1u ? 2u : 1u;
+    const uint32_t last = work->config->inter_smooth_search ? 2u : 1u;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < 32u; ++leaf) {
+        if (work->best_ids[leaf] != 3u) continue;
+        uint8_t winner = 0u;
+        for (uint32_t filter = first; filter <= last; ++filter) {
+            work->interpolation_filter[leaf] = (uint8_t)filter;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->interpolation_trials;
+            if (trial.cost < best->cost) {
+                *best = trial;
+                winner = (uint8_t)filter;
+            }
+        }
+        work->interpolation_filter[leaf] = winner;
+        work->interpolation_wins += winner != 0u;
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_idtx(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
+        const SvtAv2BlockView* b = &work->leaves[leaf];
+        if (work->best_ids[leaf] != 3u || b->w != b->h || b->w < 8u || b->w > 32u ||
+            (work->config->inter_idtx != 1u && work->config->inter_idtx != b->w))
+            continue;
+        work->tx_types[leaf] = SVT_AV2_TX_IDTX;
+        RdBasicChoice trial = *best;
+        const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        ++work->idtx_trials;
+        if (trial.cost < best->cost) {
+            *best = trial;
+            ++work->idtx_wins;
+        } else work->tx_types[leaf] = 0u;
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_tx_partition(RdWork* work, size_t sb, uint16_t decision,
+        RdBasicChoice* best) {
+    int restore = 0;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
+        const SvtAv2BlockView* b = &work->leaves[leaf];
+        const int saved_levels = work->tail && leaf < INTER_FINE_MAX_LEAVES &&
+            ((work->tail->mask | work->tail->zero_mask) & (UINT64_C(1) << (3u * leaf)));
+        if (work->best_ids[leaf] != 3u || b->w != 32u || b->h != 32u ||
+            work->tx_types[leaf] || work->ist[leaf] || saved_levels)
+            continue;
+        uint32_t winner = SVT_AV2_TX_PART_NONE;
+        for (uint32_t part = SVT_AV2_TX_PART_SPLIT; part <= SVT_AV2_TX_PART_VERT; ++part) {
+            if (!(work->config->inter_tx_partitions & (1u << part))) continue;
+            work->tx_partition[leaf] = (uint8_t)part;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->tx_partition_trials;
+            restore = 1;
+            if (trial.cost < best->cost && work->blocks[leaf * 3u].tx_partition) {
+                *best = trial;
+                winner = part;
+                restore = 0;
+            }
+        }
+        work->tx_partition[leaf] = (uint8_t)winner;
+        work->tx_partition_wins += winner != SVT_AV2_TX_PART_NONE;
+    }
+    if (restore) {
+        RdBasicChoice replay = *best;
+        const SvtAv2Error error = replay_sb_choice(work, sb, decision, &replay);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        if (replay.hash != best->hash || replay.rate != best->rate || replay.distortion != best->distortion)
+            return SVT_AV2_ERROR_INVALID_STATE;
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_primary_tx(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    int restore = 0;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
+        const SvtAv2BlockView* b = &work->leaves[leaf];
+        const int saved_levels = work->tail && leaf < INTER_FINE_MAX_LEAVES &&
+            ((work->tail->mask | work->tail->zero_mask) & (UINT64_C(1) << (3u * leaf)));
+        if (work->best_ids[leaf] != 3u || work->ist[leaf] || saved_levels) continue;
+        uint32_t candidates = 0u;
+        const int square = b->w == b->h;
+        if (square && b->w <= 16u) {
+            candidates = work->config->inter_square_tx;
+            if (b->w == 16u) candidates &= (1u << (SVT_AV2_TX_H_DCT + 1u)) - 1u;
+        } else if ((b->w == 32u && b->h == 16u) || (b->w == 16u && b->h == 32u)) {
+            const uint32_t adst = b->w == 32u ? 1u : 2u;
+            if (work->config->inter_rect_tx & 1u) candidates = 1u << adst;
+            if (work->config->inter_rect_tx & 2u) candidates |= 1u << (adst + 3u);
+            const int wide = b->w == 32u;
+            if (work->config->inter_rect_tx & (wide ? 4u : 8u))
+                candidates |= 1u << (wide ? SVT_AV2_TX_H_DCT : SVT_AV2_TX_V_DCT);
+        }
+        const uint8_t incumbent = work->tx_types[leaf];
+        uint8_t winner = incumbent;
+        for (uint32_t type = 1u; candidates && type <= SVT_AV2_TX_H_FLIPADST; ++type) {
+            if (!(candidates & (1u << type)) || type == incumbent) continue;
+            work->tx_types[leaf] = (uint8_t)type;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            if (square) ++work->square_tx_trials;
+            else ++work->rect_tx_trials;
+            restore = trial.cost >= best->cost;
+            if (!restore) { *best = trial; winner = (uint8_t)type; }
+        }
+        work->tx_types[leaf] = winner;
+        if (square) work->square_tx_wins += winner != incumbent;
+        else work->rect_tx_wins += winner != incumbent;
+    }
+    if (restore) {
+        RdBasicChoice replay = *best;
+        const SvtAv2Error error = replay_sb_choice(work, sb, decision, &replay);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        if (replay.hash != best->hash || replay.rate != best->rate || replay.distortion != best->distortion)
+            return SVT_AV2_ERROR_INVALID_STATE;
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
+enum { RD_DRL_SAME_MV = 1u, RD_DRL_NEAR = 2u };
+
+static SvtAv2Error refine_inter_drl(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t wide = work->config->frame_header.wide_motion;
+    const int projected = work->secondary != NULL;
+    const int32_t limit = svt_av2_motion_q3_limit(wide) / (projected ? 1 : 2);
+    const uint32_t first = work->drl_terminal ? 0u :
+        work->drl_candidate_index ? work->drl_candidate_index : 1u;
+    const uint32_t last = work->drl_candidate_index ? work->drl_candidate_index :
+        SVT_AV2_MIN(3u, 1u + work->config->frame_header.max_drl_bits_minus_one);
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < INTER_FINE_MAX_LEAVES; ++leaf) {
+        SvtAv2TileBlockMode incumbent;
+        if (!rd_inter_mode(work, leaf, work->best_ids[leaf], &incumbent)) {
+            fprintf(stderr, "DRL incumbent invalid at sb=%zu leaf=%u\n", sb, leaf);
+            return SVT_AV2_ERROR_INVALID_STATE;
+        }
+        work->modes[leaf] = incumbent;
+        if (!incumbent.is_inter || incumbent.reference_rank > 1u || incumbent.skip_mode) continue;
+        const SvtAv2TileBlockMode original = incumbent;
+        const uint32_t bit = 1u << leaf;
+        for (uint32_t index = first; index <= last; ++index) {
+            SvtAv2MotionVector predictor;
+            if (!rd_motion_predict_index(work, leaf, original.reference_rank, index, &predictor)) continue;
+            for (uint32_t kind = RD_DRL_SAME_MV; kind <= RD_DRL_NEAR; kind <<= 1u) {
+                if (!(work->drl_search & kind)) continue;
+                if (kind == RD_DRL_NEAR) {
+                    if (work->skip_mode_mask || predictor.mv_x < -limit || predictor.mv_x > limit ||
+                        predictor.mv_y < -limit || predictor.mv_y > limit ||
+                        (predictor.mv_x == original.mv_x && predictor.mv_y == original.mv_y)) continue;
+                } else if (projected) {
+                    int32_t delta;
+                    if (!svt_av2_mvp_quarter_delta_range(wide, original.mv_x, predictor.mv_x, &delta) ||
+                        !svt_av2_mvp_quarter_delta_range(wide, original.mv_y, predictor.mv_y, &delta)) continue;
+                }
+                const uint32_t old_mask = work->drl_mask, old_near = work->drl_near_mask;
+                const uint8_t old_index = work->drl_index[leaf];
+                work->drl_mask |= bit;
+                work->drl_index[leaf] = (uint8_t)index;
+                work->drl_near_mask = (old_near & ~bit) | (kind == RD_DRL_NEAR ? bit : 0u);
+                const ProjectedModeResult legal = projected ?
+                    preflight_projected_path(work, work->best_ids, sb, decision) : PROJECTED_MODE_OK;
+                if (legal == PROJECTED_MODE_ERROR) {
+                    fprintf(stderr, "DRL preflight invalid at sb=%zu leaf=%u rank=%u\n", sb, leaf, original.reference_rank);
+                    return SVT_AV2_ERROR_INVALID_STATE;
+                }
+                if (legal == PROJECTED_MODE_OK) {
+                    RdBasicChoice trial = *best;
+                    const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+                    const int rejected = work->drl_terminal &&
+                        (error == SVT_AV2_ERROR_INVALID_STATE || error == SVT_AV2_ERROR_INVALID_PARAMETER);
+                    if (error != SVT_AV2_ERROR_NONE && !rejected) {
+                        fprintf(stderr, "DRL replay invalid at sb=%zu leaf=%u rank=%u index=%u kind=%u\n",
+                            sb, leaf, original.reference_rank, index, kind);
+                        return error;
+                    }
+                    ++work->drl_trials;
+                    if (error == SVT_AV2_ERROR_NONE && trial.cost < best->cost) {
+                        *best = trial;
+                        incumbent = work->modes[leaf];
+                        ++work->drl_wins;
+                        continue;
+                    }
+                }
+                work->drl_mask = old_mask;
+                work->drl_near_mask = old_near;
+                work->drl_index[leaf] = old_index;
+                work->modes[leaf] = incumbent;
+            }
+        }
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_same_ref_compound(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const int32_t limit = svt_av2_motion_q3_limit(work->config->frame_header.wide_motion) / 2;
+    static const SvtAv2MotionVector offsets[] = {{0, 0}, {2, 0}, {-2, 0}, {0, 2}, {0, -2}};
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < 32u; ++leaf) {
+        const SvtAv2BlockView* b = &work->leaves[leaf];
+        if (work->best_ids[leaf] != 3u || b->w < 8u || b->h < 8u || work->modes[leaf].skip_mode) continue;
+        SvtAv2TileBlockMode near;
+        if (!near_compound_mode(work, leaf, &near)) return SVT_AV2_ERROR_INVALID_STATE;
+        const SvtAv2TileBlockMode single = work->modes[leaf];
+        const uint32_t bit = 1u << leaf;
+        const uint32_t original_drl = work->drl_mask, original_near = work->drl_near_mask;
+        uint32_t winning_drl = original_drl, winning_near = original_near;
+        SvtAv2MotionVector winner = {0, 0};
+        int accepted = 0, restore = 0;
+        for (size_t i = 0u; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            const SvtAv2MotionVector seed = {single.mv_x + offsets[i].mv_x, single.mv_y + offsets[i].mv_y};
+            if ((seed.mv_x == near.mv_x && seed.mv_y == near.mv_y) ||
+                seed.mv_x < -limit || seed.mv_x > limit || seed.mv_y < -limit || seed.mv_y > limit) continue;
+            work->compound_mask |= bit;
+            work->near_compound_mask |= bit;
+            work->new_compound_mask |= bit;
+            work->compound_seed[leaf] = seed;
+            work->drl_mask = original_drl & ~bit;
+            work->drl_near_mask = original_near & ~bit;
+            /* A same-reference pair changes the causal stack of later leaves. */
+            if (work->drl_mask >> leaf) {
+                for (uint32_t next = leaf; next < work->leaf_count; ++next) {
+                    const uint32_t next_bit = next < INTER_FINE_MAX_LEAVES ? 1u << next : 0u;
+                    SvtAv2MotionVector predictor;
+                    if ((work->drl_mask & next_bit) &&
+                        !rd_motion_predict_index(work, next, 0u, work->drl_index[next], &predictor)) {
+                        work->drl_mask &= ~next_bit;
+                        work->drl_near_mask &= ~next_bit;
+                        ++work->same_ref_drl_fallbacks;
+                    }
+                    if (!rd_inter_mode(work, next, work->best_ids[next], &work->modes[next]))
+                        return SVT_AV2_ERROR_INVALID_STATE;
+                }
+            }
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->same_ref_trials;
+            restore = trial.cost >= best->cost;
+            if (!restore) {
+                *best = trial;
+                winner = seed;
+                winning_drl = work->drl_mask;
+                winning_near = work->drl_near_mask;
+                accepted = 1;
+            }
+        }
+        work->drl_mask = winning_drl;
+        work->drl_near_mask = winning_near;
+        if (accepted) {
+            work->compound_seed[leaf] = winner;
+            ++work->same_ref_wins;
+        } else {
+            work->compound_mask &= ~bit;
+            work->near_compound_mask &= ~bit;
+            work->new_compound_mask &= ~bit;
+        }
+        if (restore) {
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            if (trial.hash != best->hash || trial.rate != best->rate || trial.distortion != best->distortion)
+                return SVT_AV2_ERROR_INVALID_STATE;
+        }
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_precision(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const int projected = work->secondary != NULL;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < 32u; ++leaf) {
+        SvtAv2TileBlockMode mode;
+        if (!rd_inter_mode(work, leaf, work->best_ids[leaf], &mode)) return SVT_AV2_ERROR_INVALID_STATE;
+        work->modes[leaf] = mode;
+        if (!mode.is_inter || mode.reference_rank > 1u || mode.skip_mode) continue;
+        SvtAv2MotionVector predictor, delta;
+        if (!rd_motion_predict_index(work, leaf, mode.reference_rank, mode.drl_index, &predictor))
+            return SVT_AV2_ERROR_INVALID_STATE;
+        if (!svt_av2_motion_integer_delta(mode.mv_x, predictor.mv_x, projected, &delta.mv_x) ||
+            !svt_av2_motion_integer_delta(mode.mv_y, predictor.mv_y, projected, &delta.mv_y) ||
+            (!delta.mv_x && !delta.mv_y)) continue;
+        const SvtAv2FrameHeaderConfig* header = &work->config->frame_header;
+        if (header->enable_mvd_sign_derive && header->disable_inter_screen && !mode.interintra &&
+            !svt_av2_motion_derived_sign_matches(delta.mv_x, delta.mv_y)) continue;
+        const uint32_t bit = 1u << leaf;
+        work->integer_mv_mask |= bit;
+        RdBasicChoice trial = *best;
+        const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        ++work->integer_mv_trials;
+        if (trial.cost < best->cost) {
+            *best = trial;
+            ++work->integer_mv_wins;
+        } else {
+            work->integer_mv_mask &= ~bit;
+            work->modes[leaf] = mode;
+        }
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_cwp(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t setting = work->config->frame_header.video_cwp;
+    const uint32_t first = setting == 2u ? 1u : setting - 2u;
+    const uint32_t last = setting == 2u ? 4u : first;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < 32u; ++leaf) {
+        SvtAv2TileBlockMode mode, predictor;
+        if (!rd_inter_mode(work, leaf, work->best_ids[leaf], &mode)) return SVT_AV2_ERROR_INVALID_STATE;
+        work->modes[leaf] = mode;
+        if (mode.reference_rank != 2u || !(mode.mv_x || mode.mv_y || mode.second_x || mode.second_y)) continue;
+        if (!near_compound_mode(work, leaf, &predictor)) return SVT_AV2_ERROR_INVALID_STATE;
+        if (mode.second_x != predictor.second_x || mode.second_y != predictor.second_y) continue;
+        uint8_t winner = 0u;
+        for (uint32_t idx = first; idx <= last; ++idx) {
+            work->cwp_index[leaf] = (uint8_t)idx;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->cwp_trials;
+            if (trial.cost < best->cost) {
+                *best = trial;
+                winner = (uint8_t)idx;
+            }
+        }
+        work->cwp_index[leaf] = winner;
+        work->modes[leaf].cwp_index = winner;
+        work->cwp_wins += winner != 0u;
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_mask(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t setting = work->config->frame_header.video_masked_compound;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < 32u; ++leaf) {
+        const SvtAv2BlockView* block = &work->leaves[leaf];
+        if (work->best_ids[leaf] != 3u || !((work->compound_mask >> leaf) & 1u) ||
+            ((work->skip_mode_mask >> leaf) & 1u) || block->w < 8u || block->h < 8u) continue;
+        const uint8_t cwp = work->cwp_index[leaf];
+        work->cwp_index[leaf] = 0u;
+        uint8_t winner = 0u;
+        const uint32_t limit = work->config->inter_wedge ? SVT_AV2_WEDGE_MASK_MAX : 2u;
+        for (uint32_t idx = 1u; idx <= limit; ++idx) {
+            if (idx < 3u) {
+                if (setting != 4u && setting != idx + 1u) continue;
+            } else {
+                const uint32_t wedge = (idx - 3u) / 2u, angle = wedge / 4u;
+                if (!(work->config->inter_wedge & (1u << angle)) ||
+                    (wedge % 4u == 0u && !svt_av2_wedge_has_zero_distance(angle))) continue;
+            }
+            work->blend_mask[leaf] = (uint8_t)idx;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            if (idx < 3u) ++work->diff_trials;
+            else ++work->wedge_trials;
+            if (trial.cost < best->cost) {
+                *best = trial;
+                winner = (uint8_t)idx;
+            }
+        }
+        work->blend_mask[leaf] = winner;
+        work->cwp_index[leaf] = winner ? 0u : cwp;
+        work->diff_wins += winner == 1u || winner == 2u;
+        work->wedge_wins += winner >= 3u;
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_interintra(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t setting = work->config->frame_header.video_interintra;
+    const uint32_t first = setting == 2u ? 1u : setting - 2u;
+    const uint32_t last = setting == 2u ? 4u : first;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
+        SvtAv2TileBlockMode mode;
+        if (!rd_inter_mode(work, leaf, work->best_ids[leaf], &mode)) return SVT_AV2_ERROR_INVALID_STATE;
+        if (!mode.is_inter || mode.reference_rank == 2u || mode.skip_mode ||
+            work->leaves[leaf].w < 8u || work->leaves[leaf].h < 8u) continue;
+        uint8_t winner = 0u;
+        for (uint32_t type = first; type <= last; ++type) {
+            work->interintra_type[leaf] = (uint8_t)type;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->interintra_trials;
+            if (trial.cost < best->cost) {
+                *best = trial;
+                winner = (uint8_t)type;
+            }
+        }
+        work->interintra_type[leaf] = winner;
+        work->interintra_wins += winner != 0u;
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_bawp(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t mode_selection = work->config->frame_header.video_bawp;
+    const uint32_t first = mode_selection == 6u ? 1u : mode_selection - 1u;
+    const uint32_t last = mode_selection == 6u ? 4u : first;
+    int restore = 0;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
+        const SvtAv2BlockView* b = &work->leaves[leaf];
+        SvtAv2TileBlockMode mode;
+        int32_t rx, ry;
+        if (work->best_ids[leaf] != 3u || b->w < 8u || b->h < 8u || (!b->x && !b->y) ||
+            !rd_inter_mode(work, leaf, 3u, &mode) || mode.reference_rank > 1u || mode.skip_mode ||
+            !bawp_template(work, b, &mode, 0u, &rx, &ry))
+            continue;
+        uint8_t winner = 0u;
+        for (uint32_t variant = first; variant <= last; ++variant) {
+            if ((variant == 2u || variant == 3u) && work->config->frame_header.video_amvd)
+                continue;
+            if (variant == 4u) {
+                SvtAv2BlockView planes[3];
+                const SvtAv2Error error = plane_blocks(work, leaf, planes);
+                if (error != SVT_AV2_ERROR_NONE) return error;
+                if (!bawp_template(work, &planes[1], &mode, 1u, &rx, &ry)) continue;
+            }
+            work->bawp[leaf] = (uint8_t)variant;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->bawp_trials;
+            restore = trial.cost >= best->cost;
+            if (!restore) {
+                *best = trial;
+                winner = (uint8_t)variant;
+            }
+        }
+        work->bawp[leaf] = winner;
+        work->bawp_wins += winner != 0u;
+    }
+    if (restore) {
+        RdBasicChoice replay = *best;
+        const SvtAv2Error error = replay_sb_choice(work, sb, decision, &replay);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        if (replay.hash != best->hash || replay.rate != best->rate || replay.distortion != best->distortion)
+            return SVT_AV2_ERROR_INVALID_STATE;
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
+enum { SKIP_RD_ZERO = 1, SKIP_RD_FORCE_ZERO, SKIP_RD_RESIDUAL, SKIP_RD_BOTH, SKIP_RD_MOVING };
+
+static SvtAv2Error refine_skip_mode(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const int first = work->skip_mode_rd == SKIP_RD_RESIDUAL;
+    const int last = work->skip_mode_rd >= SKIP_RD_RESIDUAL;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count && leaf < INTER_FINE_MAX_LEAVES; ++leaf) {
+        SvtAv2TileBlockMode mode;
+        if (!rd_inter_mode(work, leaf, work->best_ids[leaf], &mode)) return SVT_AV2_ERROR_INVALID_STATE;
+        work->modes[leaf] = mode;
+        const int moving = mode.mv_x || mode.mv_y || mode.second_x || mode.second_y;
+        if (!mode.is_inter || mode.skip_mode || mode.drl_index || (moving && work->skip_mode_rd != SKIP_RD_MOVING) ||
+            (work->secondary && mode.reference_rank != 2u)) continue;
+        SvtAv2MotionCell cells[INTER_FINE_MAX_LEAVES];
+        const SvtAv2MotionPrefix prefix = rd_motion_prefix(work, leaf, cells);
+        if (!svt_av2_tile_rate_skip_matches(work->rate, &work->leaves[leaf], &prefix, &mode)) continue;
+        const uint32_t bit = 1u << leaf, previous_skip = work->inter_skip_mask;
+        uint32_t selected_skip = previous_skip;
+        int accepted = 0;
+        work->skip_mode_mask |= bit;
+        for (int residual = first; residual <= last; ++residual) {
+            work->inter_skip_mask = residual ? previous_skip & ~bit : previous_skip | bit;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->skip_mode_trials;
+            if (trial.cost < best->cost || work->skip_mode_rd == SKIP_RD_FORCE_ZERO) {
+                *best = trial;
+                selected_skip = work->inter_skip_mask;
+                accepted = 1;
+            }
+        }
+        work->inter_skip_mask = selected_skip;
+        if (accepted) {
+            ++work->skip_mode_wins;
+        } else {
+            work->skip_mode_mask &= ~bit;
+            work->modes[leaf] = mode;
+        }
+    }
+    region_copy(work, 1);
+    return SVT_AV2_ERROR_NONE;
+}
+
 /* Reopen single-reference competition on the final partition. Coarse LAST
  * versus LONG decisions do not price the final finer leaves or their skip. */
 static SvtAv2Error refine_single_leaf(RdWork* work, size_t sb, uint16_t decision,
@@ -5124,7 +6412,7 @@ static SvtAv2Error refine_single_leaf(RdWork* work, size_t sb, uint16_t decision
         if (!rd_motion_predict(work,i,rank,&pred)) return SVT_AV2_ERROR_INVALID_STATE;
         const SvtAv2FrameBuffer* ref = rank ? work->secondary : work->reference;
         uint64_t sad;
-        err = fine_search_projected(work,ref,&blocks[0],pred,&mv,&sad);
+        err = fine_search_projected_from(work,ref,&blocks[0],pred,&mv,&sad,work->compound_single_step);
         if (err) return err;
         if (sad > incumbent[0]+incumbent[0]/8u+blocks[0].w*blocks[0].h) continue;
         work->best_ids[i] = 3u;
@@ -5162,7 +6450,7 @@ static SvtAv2Error refine_compound_vector(RdWork* work, unsigned leaf,
         const SvtAv2BlockView blocks[3], SvtAv2TileBlockMode mode,
         SvtAv2MotionVector predictor, SvtAv2MotionVector* best, uint64_t lowest) {
     static const int8_t offsets[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
-    for (int step = 8; step >= 2 && lowest; step /= 2) {
+    for (int step = work->compound_joint_step; step >= 2 && lowest; step /= 2) {
         const SvtAv2MotionVector center = *best;
         for (unsigned j = 0; j < 4; ++j) {
             const SvtAv2MotionVector target = {center.mv_x + offsets[j][0]*step,
@@ -5183,7 +6471,7 @@ static SvtAv2Error refine_compound_vector(RdWork* work, unsigned leaf,
 
 /* Price each leaf with both residual choices before committing its motion
  * to the prefix used by subsequent blocks. */
-static SvtAv2Error refine_compound_leaves(RdWork* work,size_t sb,uint16_t decision,RdBasicChoice* best) {
+static SvtAv2Error refine_compound_leaves(RdWork* work,size_t sb,uint16_t decision,RdBasicChoice* best,int clipped) {
     RdBasicChoice trial = *best;
     SvtAv2Error err = replay_sb_choice(work,sb,decision,&trial);
     if (err) return err;
@@ -5192,7 +6480,7 @@ static SvtAv2Error refine_compound_leaves(RdWork* work,size_t sb,uint16_t decisi
         SvtAv2BlockView blocks[3];
         err = plane_blocks(work,i,blocks);
         if (err) return err;
-        if (work->search_near_compound >= 4) {
+        if (!clipped && work->search_near_compound >= 4) {
             err = refine_single_leaf(work,sb,decision,i,blocks,best);
             if (err) return err;
         }
@@ -5203,23 +6491,31 @@ static SvtAv2Error refine_compound_leaves(RdWork* work,size_t sb,uint16_t decisi
         if (err) return err;
         SvtAv2TileBlockMode near;
         if (!near_compound_mode(work,i,&near)) continue;
-        SvtAv2MotionSearchResult integer;
-        err = svt_av2_motion_estimate(work->source,work->secondary,&blocks[0],&integer);
-        if (err) return err;
-        if (work->me_pyramid[0]) rd_hierarchical_motion(work,work->secondary,&blocks[0],&integer);
-        work->stats.motion_candidates += integer.candidates;
+        SvtAv2MotionSearchResult integer = {0};
+        if (!clipped && work->compound_seeds == 4u) {
+            err = svt_av2_motion_estimate(work->source,work->secondary,&blocks[0],&integer);
+            if (err) return err;
+            if (work->me_pyramid[0]) rd_hierarchical_motion(work,work->secondary,&blocks[0],&integer);
+            work->stats.motion_candidates += integer.candidates;
+        }
         const SvtAv2MotionVector pred = {near.second_x,near.second_y};
         const SvtAv2MotionVector seeds[] = {pred,pred,{-near.mv_x,-near.mv_y},
             {integer.mv.mv_x*8,integer.mv.mv_y*8}};
         unsigned winner=0, skip=initial_skip;
         SvtAv2MotionVector selected={0,0};
-        const int joint = work->search_near_compound == 5;
+        const int joint = !clipped && work->search_near_compound == 5;
+        const unsigned candidates = clipped ? 1u : work->compound_seeds + (unsigned)joint;
         SvtAv2MotionVector joint_seed = pred;
         uint64_t joint_sad = UINT64_MAX;
-        for (unsigned k=0;k<4u+(unsigned)joint;++k) {
+        for (unsigned candidate=0;candidate<candidates;++candidate) {
+            const unsigned k = candidate < work->compound_seeds ? candidate : 4u;
             SvtAv2TileBlockMode mode = near;
             SvtAv2MotionVector v = pred;
-            if (!k) mode=(SvtAv2TileBlockMode){.is_inter=1u,.reference_rank=2u};
+            if (!k) {
+                mode = global_compound_mode(work, &work->leaves[i]);
+                /* AV2 uses the extended warp filter below 8x8 on chroma. */
+                if (mode.global_motion && (blocks[1].w < 8u || blocks[1].h < 8u)) continue;
+            }
             if (k >= 2u) {
                 if (k == 4u) {
                     v = joint_seed;
@@ -5250,6 +6546,7 @@ static SvtAv2Error refine_compound_leaves(RdWork* work,size_t sb,uint16_t decisi
                 work->inter_skip_mask=(initial_skip & ~bit) | (zero ? bit : 0u);
                 trial=*best;
                 err=replay_sb_choice(work,sb,decision,&trial);
+                if (clipped && err == SVT_AV2_ERROR_INVALID_STATE) continue;
                 if (err) return err;
                 if (trial.cost < best->cost) {
                     *best=trial;
@@ -5271,6 +6568,24 @@ static SvtAv2Error refine_compound_leaves(RdWork* work,size_t sb,uint16_t decisi
         if (err) return err;
     }
     return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error replay_video_intra_trial(RdWork* work, size_t sb, uint16_t decision,
+    RdBasicChoice* trial, int* legal) {
+    *legal = 1;
+    if (work->long_mask && work->config->frame_header.ref_distance[1] > 3u) {
+        SvtAv2TileBlockMode saved[RD_MAX_LEAVES];
+        const size_t bytes = work->leaf_count * sizeof(*saved);
+        memcpy(saved, work->modes, bytes);
+        const ProjectedModeResult state = preflight_projected_path(work, work->best_ids, sb, decision);
+        memcpy(work->modes, saved, bytes);
+        if (state == PROJECTED_MODE_ERROR) return SVT_AV2_ERROR_INVALID_STATE;
+        if (state == PROJECTED_MODE_EMPTY) {
+            *legal = 0;
+            return SVT_AV2_ERROR_NONE;
+        }
+    }
+    return replay_sb_choice(work, sb, decision, trial);
 }
 
 /* Compare extended intra predictors on exposed regions of the winning inter
@@ -5313,12 +6628,13 @@ static SvtAv2Error refine_video_intra(RdWork* work, size_t sb, uint16_t decision
         changed += work->best_ids[i] != original[i];
     }
     if (!changed) return SVT_AV2_ERROR_NONE;
-    error = replay_sb_choice(work,sb,decision,&trial);
+    int legal;
+    error = replay_video_intra_trial(work, sb, decision, &trial, &legal);
     if (error) return error;
-    if (trial.cost < best->cost) {
+    if (legal && trial.cost < best->cost) {
         *best = trial;
-    } else if (changed > 1 && work->source->visible_height >= 2160u &&
-               work->config->frame_header.inter_intra_search == 2u) {
+    } else if (changed > 1 && (!legal || (work->source->visible_height >= 2160u &&
+               work->config->frame_header.inter_intra_search == 2u))) {
         /* An expensive intra leaf can mask an improvement elsewhere in the
          * group. Price each proposed change against the accepted prefix. */
         uint8_t proposed[RD_MAX_LEAVES];
@@ -5327,9 +6643,9 @@ static SvtAv2Error refine_video_intra(RdWork* work, size_t sb, uint16_t decision
         for (unsigned i = 0; i < work->leaf_count; ++i) {
             if (proposed[i] == original[i]) continue;
             work->best_ids[i] = proposed[i];
-            error = replay_sb_choice(work, sb, decision, &trial);
+            error = replay_video_intra_trial(work, sb, decision, &trial, &legal);
             if (error) return error;
-            if (trial.cost < best->cost) *best = trial;
+            if (legal && trial.cost < best->cost) *best = trial;
             else work->best_ids[i] = original[i];
         }
     } else {
@@ -5340,8 +6656,10 @@ static SvtAv2Error refine_video_intra(RdWork* work, size_t sb, uint16_t decision
 
 static SvtAv2Error refine_ist_leaf(RdWork* work, size_t sb, uint16_t decision,
     uint32_t leaf, uint32_t primary, RdBasicChoice* best) {
-    const uint32_t first = primary == 3u ? 22u : 1u;
-    const uint32_t count = primary == 3u ? 12u : 21u;
+    const int inter = work->modes[leaf].is_inter;
+    const uint32_t setting = work->config->frame_header.video_inter_ist;
+    const uint32_t first = inter ? (setting == 2u ? 1u : setting - 2u) : primary == 3u ? 22u : 1u;
+    const uint32_t count = inter ? (setting == 2u ? 3u : 1u) : primary == 3u ? 12u : 21u;
     const uint64_t entering_cost = best->cost, entering_rate = best->rate;
     uint8_t winner = 0u;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -5350,7 +6668,8 @@ static SvtAv2Error refine_ist_leaf(RdWork* work, size_t sb, uint16_t decision,
         RdBasicChoice trial = *best;
         SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
         if (error != SVT_AV2_ERROR_NONE) return error;
-        ++work->ist_trials;
+        if (inter) ++work->inter_ist_trials;
+        else ++work->ist_trials;
         if (!work->blocks[leaf * 3u].ist) continue;
         trial.id = (UINT64_C(1) << 48u) | ((uint64_t)decision << 16u) | (leaf << 6u) | code;
         ++work->stats.candidate_count;
@@ -5371,8 +6690,61 @@ static SvtAv2Error refine_ist_leaf(RdWork* work, size_t sb, uint16_t decision,
         replay.hash != best->hash || replay.cost != best->cost ||
         work->blocks[leaf * 3u].ist != winner)
         return SVT_AV2_ERROR_INVALID_STATE;
-    work->ist_wins += winner != 0u;
+    if (inter) work->inter_ist_wins += winner != 0u;
+    else work->ist_wins += winner != 0u;
     return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_ist(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    for (uint32_t i = 0u; i < work->leaf_count; ++i) {
+        const SvtAv2TileCoeffBlock* b = work->blocks + i * 3u;
+        const uint32_t limit = svt_av2_inter_ist_eob_limit(b->width, b->height, b->tx_type);
+        if (!work->modes[i].is_inter || !limit || b->width > 32u || b->height > 32u) continue;
+        SvtAv2TxSize size;
+        if (svt_av2_coeff_tx_size_from_dims(b->width, b->height, &size) != SVT_AV2_COEFF_OK)
+            return SVT_AV2_ERROR_INVALID_STATE;
+        const uint16_t* scan = svt_av2_coeff_scan_view(size);
+        const uint32_t eob = svt_av2_coeff_find_eob(b->qcoeff, scan, svt_av2_coeff_coeff_count(size));
+        if (eob < 4u || eob > 2u * limit) continue;
+        const SvtAv2Error error = refine_ist_leaf(work, sb, decision, i, b->tx_type, best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    return SVT_AV2_ERROR_NONE;
+}
+
+static SvtAv2Error refine_inter_cctx(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
+    const uint32_t setting = work->config->frame_header.video_cctx;
+    const uint32_t first = setting == 2u ? 1u : setting - 2u;
+    const uint32_t last = setting == 2u ? 6u : first;
+    for (uint32_t leaf = 0u; leaf < work->leaf_count; ++leaf) {
+        if (!work->modes[leaf].is_inter) continue;
+        const SvtAv2TileCoeffBlock* u = work->blocks + leaf * 3u + 1u;
+        if (work->source->chroma_format != SVT_AV2_CHROMA_420 && u->width >= 32u && u->height >= 32u)
+            continue;
+        const size_t count = (size_t)SVT_AV2_MIN(u->width, 32u) * SVT_AV2_MIN(u->height, 32u);
+        size_t i = 0u;
+        while (i < count && !u->qcoeff[i] && !(u + 1)->qcoeff[i]) ++i;
+        if (i == count) continue;
+        uint8_t winner = 0u;
+        for (uint32_t type = first; type <= last; ++type) {
+            work->cctx_type[leaf] = (uint8_t)type;
+            RdBasicChoice trial = *best;
+            const SvtAv2Error error = replay_sb_choice(work, sb, decision, &trial);
+            if (error != SVT_AV2_ERROR_NONE) return error;
+            ++work->cctx_trials;
+            if (u->cctx_type && trial.cost < best->cost) {
+                *best = trial;
+                winner = (uint8_t)type;
+            }
+        }
+        work->cctx_type[leaf] = winner;
+        work->cctx_wins += winner != 0u;
+    }
+    RdBasicChoice replay = *best;
+    const SvtAv2Error error = replay_sb_choice(work, sb, decision, &replay);
+    if (error != SVT_AV2_ERROR_NONE) return error;
+    return replay.hash == best->hash && replay.cost == best->cost && replay.rate == best->rate ?
+        SVT_AV2_ERROR_NONE : SVT_AV2_ERROR_INVALID_STATE;
 }
 
 static SvtAv2Error refine_ist(RdWork* work, size_t sb, uint16_t decision, RdBasicChoice* best) {
@@ -5581,6 +6953,12 @@ static SvtAv2Error refine_video_rect(RdWork* work, size_t sb, uint16_t* decision
         error = svt_av2_partition_traverse_sb_plan(&work->geometry, sb, work->output->decisions,
             work->output->decision_count, collect_leaf, work);
         if (error != SVT_AV2_ERROR_NONE) break;
+        if (work->rect_min_size) {
+            uint32_t small = 0u;
+            for (uint32_t i = 0u; i < work->leaf_count; ++i)
+                small |= work->leaves[i].w < work->rect_min_size || work->leaves[i].h < work->rect_min_size;
+            if (small) continue;
+        }
         uint8_t ids[INTER_FINE_MAX_LEAVES];
         if (inter_count) {
             work->long_mask = work->q3_seed_mask = 0u;
@@ -5590,7 +6968,7 @@ static SvtAv2Error refine_video_rect(RdWork* work, size_t sb, uint16_t* decision
                 const int intact = b->w == 32u && b->h == 32u;
                 const int half_rect = (b->w == 32u && b->h == 16u) || (b->w == 16u && b->h == 32u);
                 const int search_child = motion_rect && (arm >= 50u || (mixed_motion && half_rect)) &&
-                    incumbent.ids[old] == 3u;
+                    incumbent.ids[old] == 3u && legal_mode(work, i, 3u);
                 const int motion_child = search_child || (work->config->inter_fine && b->w == 16u &&
                     b->h == 16u && incumbent.ids[old] == 3u);
                 ids[i] = intact || motion_child ? incumbent.ids[old] : UINT8_MAX;
@@ -6044,14 +7422,201 @@ static SvtAv2Error screen_still_trees(RdWork* work, size_t sb, uint16_t* decisio
     return SVT_AV2_ERROR_NONE;
 }
 
+enum { CAMERA_BOTTOM_WARP = 1, CAMERA_BOTTOM_NEAR_PAIR = 2 };
+
+/* Try a coded 64x64 inter predictor with zero residual while scoring and
+ * writing only visible samples. Leave the split incumbent intact until it loses. */
+static int select_bottom_camera_leaf(RdWork* work, size_t sb,
+    const RdBasicChoice* incumbent, RdBasicChoice* trial) {
+    const SvtAv2BlockView* visible = work->region;
+    if (visible->w != 64u || visible->h <= 32u) return 0;
+
+    const SvtAv2BlockView coded[3] = {
+        {visible->x, visible->y, 64u, 64u, NULL},
+        {visible[1].x, visible[1].y, 32u, 32u, NULL},
+        {visible[2].x, visible[2].y, 32u, 32u, NULL},
+    };
+    static const int32_t zero[32u * 32u] = {0};
+    SvtAv2TileCoeffBlock blocks[3] = {0};
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        blocks[p] = (SvtAv2TileCoeffBlock){.plane = p, .x = coded[p].x, .y = coded[p].y,
+            .width = coded[p].w, .height = coded[p].h, .qcoeff = zero};
+    }
+    SvtAv2TileBlockMode mode;
+    if (work->camera_bottom_full == CAMERA_BOTTOM_NEAR_PAIR) {
+        mode = (SvtAv2TileBlockMode){.is_inter = 1u, .reference_rank = 2u};
+        if (svt_av2_tile_rate_motion_predict_index(work->rate, &coded[0], 0u, 0u, NULL, &mode.mv_x, &mode.mv_y) ||
+            svt_av2_tile_rate_motion_predict_index(work->rate, &coded[0], 1u, 0u, NULL, &mode.second_x, &mode.second_y))
+            return 0;
+        mode.skip_mode = svt_av2_tile_rate_skip_matches(work->rate, &coded[0], NULL, &mode) != 0;
+    } else {
+        mode = work->secondary ? global_compound_mode(work, &coded[0]) : global_single_mode(work, &coded[0]);
+    }
+    if (RD_RATE(work, sb, SVT_AV2_BOTTOM_UNSPLIT_PLAN, blocks, 3u, &mode, 1u, 0, &trial->rate) != 0 ||
+        trial->rate >= incumbent->rate ||
+        predict_with_motion(work, 0u, 3u, coded, NULL, 0, &mode, work->prediction) != SVT_AV2_ERROR_NONE)
+        return 0;
+
+    const uint32_t depth = work->source->bit_depth, step = depth > 8u ? 2u : 1u;
+    uint64_t sse[3] = {0};
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        const SvtAv2BlockView* b = &visible[p];
+        for (uint32_t y = 0u; y < b->h; ++y) {
+            const uint8_t* src = work->source->planes[p] +
+                (size_t)(b->y + y) * work->source->strides[p] + (size_t)b->x * step;
+            const uint16_t* pred = work->prediction[p] + (size_t)y * coded[p].w;
+            for (uint32_t x = 0u; x < b->w; ++x) {
+                const int diff = (int)svt_av2_sample_load(src + x * step, depth) - pred[x];
+                sse[p] += (uint64_t)(diff * diff);
+            }
+        }
+    }
+    trial->distortion = svt_av2_rd_distortion(sse, depth, SVT_AV2_CHROMA_420);
+    if (svt_av2_rd_cost(trial->distortion, work->stats.lambda_q8, trial->rate, &trial->cost) ||
+        trial->cost >= incumbent->cost)
+        return 0;
+
+    work->output->decisions[sb] = SVT_AV2_BOTTOM_UNSPLIT_PLAN;
+    work->leaf_count = 1u;
+    work->leaves[0] = coded[0];
+    work->modes[0] = mode;
+    work->ids[0] = 3u;
+    work->uv_ids[0] = 0u;
+    work->coeff_count = 3u * (sizeof(zero) / sizeof(*zero));
+    memset(work->coeffs, 0, work->coeff_count * sizeof(*work->coeffs));
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        work->blocks[p] = blocks[p];
+        work->blocks[p].qcoeff = work->coeffs + p * (sizeof(zero) / sizeof(*zero));
+        const SvtAv2BlockView* b = &visible[p];
+        for (uint32_t y = 0u; y < b->h; ++y) {
+            uint8_t* dst = work->recon->planes[p] +
+                (size_t)(b->y + y) * work->recon->strides[p] + (size_t)b->x * step;
+            const uint16_t* pred = work->prediction[p] + (size_t)y * coded[p].w;
+            for (uint32_t x = 0u; x < b->w; ++x)
+                svt_av2_sample_store(dst + x * step, depth, pred[x]);
+        }
+    }
+    trial->id = plan_candidate_id(SVT_AV2_BOTTOM_UNSPLIT_PLAN, 0u, 3u);
+    trial->hash = path_hash(work);
+    ++work->camera_bottom_full_wins;
+    return 1;
+}
+
+static SvtAv2Error commit_sb(RdWork* work, size_t sb, uint16_t decision,
+    const RdBasicChoice* best, int partial) {
+    SVT_AV2_IP_START(profile_commit);
+    RdBasicChoice bottom;
+    if (partial && work->camera_bottom_full && select_bottom_camera_leaf(work, sb, best, &bottom)) {
+        decision = SVT_AV2_BOTTOM_UNSPLIT_PLAN;
+        best = &bottom;
+    }
+    ++work->stats.replay_checks;
+    SvtAv2Error error = append_winner(work);
+    if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+    uint64_t rate;
+    if (RD_RATE(work, sb, decision, work->blocks, work->leaf_count * 3u,
+        work->reference == NULL ? NULL : work->modes, work->reference == NULL ? 0u : work->leaf_count, 1, &rate) != 0 || rate != best->rate) {
+        region_copy(work, 1); return SVT_AV2_ERROR_INVALID_STATE;
+    }
+    work->rect32_wins += svt_av2_partition_is_mixed_rect32(decision) != 0;
+    work->rect16_wins += svt_av2_partition_is_rect16(decision) != 0;
+    work->half_rect_wins += svt_av2_partition_is_half_rect(decision) != 0;
+    if (work->smooth_grid) {
+        const size_t cols = work->geometry.visible_width / 4u;
+        for (uint32_t i = 0u; i < work->leaf_count; ++i) {
+            const SvtAv2BlockView* b = work->leaves + i;
+            const uint32_t smooth = rd_smooth_mode(work->ids[i]) | (rd_smooth_mode(work->uv_ids[i]) << 1u);
+            for (uint32_t y = b->y / 4u; y < (b->y + b->h) / 4u; ++y)
+                memset(work->smooth_grid + y * cols + b->x / 4u, (int)smooth, b->w / 4u);
+        }
+    }
+    if (work->fine_trace && !partial && work->leaf_count > 4u) trace_fine_winner(work);
+    work->stats.distortion += best->distortion; work->stats.rate_q12 += best->rate; work->stats.cost += best->cost;
+    if (work->config->candidate_hook != NULL)
+        work->config->candidate_hook(work->config->candidate_hook_user, sb, best->id,
+            best->distortion, best->rate, best->cost, 1);
+    if (best->id >> 32u) work->stats.winner_hash = hash_word(work->stats.winner_hash, (uint32_t)(best->id >> 32u));
+    work->stats.winner_hash = hash_word(hash_word(work->stats.winner_hash, (uint32_t)best->id), (uint32_t)best->hash);
+    SVT_AV2_IP_ADD(work->profile->final, profile_commit);
+    return SVT_AV2_ERROR_NONE;
+}
+
+/* Like SVT-AV1's static ME bypass, test the zero-motion primary reference
+ * before HME. Bound the error per small cell on all planes so a static
+ * background cannot hide a moving edge, subtitle or chroma change. */
+static int static_sb_matches(const RdWork* work, const SvtAv2FrameBuffer* reference) {
+    const uint32_t depth = work->source->bit_depth, step = depth > 8u ? 2u : 1u;
+    const uint32_t limit = work->static_sb_sad << (depth - 8u);
+    for (uint32_t p = 0; p < 3u; ++p) {
+        const SvtAv2BlockView* b = &work->region[p];
+        const uint32_t cell = p && work->source->chroma_format == SVT_AV2_CHROMA_420 ? 4u : 8u;
+        for (uint32_t by = 0; by < b->h; by += cell) for (uint32_t bx = 0; bx < b->w; bx += cell) {
+            uint32_t sad = 0;
+            for (uint32_t y = by; y < by + cell; ++y) {
+                const size_t xbytes = (size_t)(b->x + bx) * step;
+                const uint8_t* src = work->source->planes[p] + (size_t)(b->y + y) * work->source->strides[p] + xbytes;
+                const uint8_t* ref = reference->planes[p] + (size_t)(b->y + y) * reference->strides[p] + xbytes;
+                for (uint32_t x = 0; x < cell; ++x) {
+                    const uint32_t d = (uint32_t)abs((int)svt_av2_sample_load(src + x * step, depth) -
+                        (int)svt_av2_sample_load(ref + x * step, depth));
+                    if (d > 8u * limit) return 0;
+                    sad += d;
+                }
+            }
+            if (sad > limit * cell * cell) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Compare the inexpensive compound skip symbol on the same unsplit SB.
+ * The static single-reference bypass would otherwise end the mode search. */
+static SvtAv2Error compare_static_skip_mode(RdWork* work, size_t sb, RdBasicChoice* best) {
+    SvtAv2TileBlockMode mode;
+    if (!svt_av2_tile_rate_camera_skip(work->rate, work->leaves, &mode) &&
+        (!near_compound_mode(work, 0u, &mode) ||
+         !svt_av2_tile_rate_skip_matches(work->rate, work->leaves, NULL, &mode)))
+        return SVT_AV2_ERROR_NONE;
+
+    const int global = work->static_global;
+    work->static_global = 0;
+    work->compound_mask = work->near_compound_mask = work->skip_mode_mask = 1u;
+    RdBasicChoice trial = {.id = best->id | (UINT64_C(1) << 49u)};
+    SvtAv2Error error = replay_sb_choice(work, sb, 0u, &trial);
+    if (error != SVT_AV2_ERROR_NONE) return error;
+    ++work->skip_mode_trials;
+    ++work->stats.candidate_count;
+    if (trial.cost < best->cost && static_sb_matches(work, work->recon)) {
+        *best = trial;
+        ++work->skip_mode_wins;
+        return SVT_AV2_ERROR_NONE;
+    }
+    work->compound_mask = work->near_compound_mask = work->skip_mode_mask = 0u;
+    work->static_global = global;
+    return best->cost == UINT64_MAX ? SVT_AV2_ERROR_NONE : replay_sb_choice(work, sb, 0u, best);
+}
+
 static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
     SVT_AV2_IP_START(profile_coarse);
     memset(work->ist, 0, sizeof(work->ist));
+    memset(work->cctx_type, 0, sizeof(work->cctx_type));
 /* Transform input is position-independent: preserve exact cache across SBs.
      * A new frame owns a fresh zero-initialized cache with immutable transform state. */
     if (work->basic_memo) {memset(work->basic_memo->slots,0,sizeof(work->basic_memo->slots));work->basic_memo->count=0u;}
     work->coeff_policy = 0u; work->motion_policy = 0u; work->wide_stage = 0u;
     work->inter_skip_mask = 0u;
+    work->static_global = 0;
+    work->clipped_global_mask = 0u;
+    memset(work->interpolation_filter, 0, sizeof(work->interpolation_filter));
+    memset(work->tx_partition, 0, sizeof(work->tx_partition));
+    work->skip_mode_mask = 0u;
+    work->drl_mask = work->drl_near_mask = 0u;
+    memset(work->drl_index, 0, sizeof(work->drl_index));
+    work->integer_mv_mask = 0u;
+    memset(work->cwp_index, 0, sizeof(work->cwp_index));
+    memset(work->blend_mask, 0, sizeof(work->blend_mask));
+    memset(work->interintra_type, 0, sizeof(work->interintra_type));
+    memset(work->bawp, 0, sizeof(work->bawp));
     if (work->tail) {
         work->tail->mask = work->tail->zero_mask = 0u;
         work->tail->apply_levels = 0;
@@ -6090,6 +7655,117 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
     work->new_compound_mask = work->near_compound_mask = work->compound_mask = 0;
     if (partial) ++work->stats.partial_superblocks; else ++work->stats.full_superblocks;
     region_copy(work, 0);
+    const int static_zero = work->static_sb_sad && (!partial || work->edge_inter) &&
+        static_sb_matches(work, work->reference);
+    const int try_global = work->static_sb_sad && !partial && work->config->frame_header.global_motion[0].zoom;
+    const unsigned role = work->config->frame_header.paired_role;
+    const int static_base = static_zero || try_global;
+    const int try_display_skip = work->static_skip_mode && !partial &&
+        role >= SVT_AV2_ONLY_MIDPOINT && role <= SVT_AV2_LAST_MIDPOINT;
+    if (static_base || try_display_skip) {
+        work->output->decisions[sb] = 0u;
+        work->leaf_count = 0u;
+        error = svt_av2_partition_traverse_sb_plan(&work->geometry, sb,
+            work->output->decisions, work->output->decision_count, collect_leaf, work);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        /* AV2 still needs its implicit edge leaves at non-aligned sizes.
+         * Seed the causal motion prefix with each legal zero predictor. */
+        uint32_t leaf = 0u;
+        for (; static_base && leaf < work->leaf_count && leaf < INTER_FINE_MAX_LEAVES; ++leaf) {
+            SvtAv2TileBlockMode* zero = &work->modes[leaf];
+            work->mvs[leaf] = (SvtAv2MotionVector){0, 0};
+            if (!legal_mode(work, leaf, 3u) || !rd_inter_motion(work, leaf, 3u, zero) ||
+                zero->mv_x || zero->mv_y)
+                break;
+        }
+        if (!static_base || leaf == work->leaf_count) {
+            RdBasicChoice best = {.cost = UINT64_MAX, .id = (UINT64_C(1) << 55u) | 3u};
+            memset(work->best_ids, 3, work->leaf_count);
+            work->inter_skip_mask = (1u << work->leaf_count) - 1u;
+            work->static_global = try_global && !static_zero;
+            if (static_base) {
+                error = replay_sb_choice(work, sb, 0u, &best);
+                if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+            }
+            if (try_display_skip || (static_zero && !partial && work->static_skip_mode)) {
+                if (work->static_global && !static_sb_matches(work, work->recon)) best.cost = UINT64_MAX;
+                error = compare_static_skip_mode(work, sb, &best);
+                if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+            }
+            const unsigned distance = work->config->motion_distance[0];
+            const int static_camera_root = work->camera_root_rd >= 2 && distance &&
+                (work->camera_root_rd == 3 || distance <= 8u);
+            if (static_zero && try_global && (work->secondary || static_camera_root)) {
+                const uint32_t skip_mode = work->skip_mode_mask;
+                work->compound_mask = work->near_compound_mask = work->skip_mode_mask = 0u;
+                work->static_global = 1;
+                RdBasicChoice warped = {.id = best.id | (UINT64_C(1) << 54u)};
+                error = replay_sb_choice(work, sb, 0u, &warped);
+                if (error != SVT_AV2_ERROR_NONE && (!static_camera_root || error != SVT_AV2_ERROR_INVALID_STATE)) {
+                    region_copy(work, 1);
+                    return error;
+                }
+                ++work->stats.candidate_count;
+                if (error == SVT_AV2_ERROR_NONE && warped.cost < best.cost && static_sb_matches(work, work->recon))
+                    best = warped;
+                else {
+                    work->static_global = 0;
+                    work->compound_mask = work->near_compound_mask = work->skip_mode_mask = skip_mode;
+                    error = replay_sb_choice(work, sb, 0u, &best);
+                    if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+                }
+            }
+            if (best.cost != UINT64_MAX && (static_zero || static_sb_matches(work, work->recon))) {
+                uint16_t static_plan = 0;
+                const uint16_t strip_plan = SVT_AV2_BOTTOM_STRIP_PLAN;
+                if (partial && static_zero && work->static_edge_strips && work->region[0].w == 64u &&
+                    svt_av2_partition_plan_validate_sb(&work->geometry, sb, strip_plan) == 0) {
+                    const uint32_t original_count = work->leaf_count, original_skip = work->inter_skip_mask;
+                    SvtAv2BlockView original_leaves[INTER_FINE_MAX_LEAVES];
+                    memcpy(original_leaves, work->leaves, original_count * sizeof(*original_leaves));
+                    work->output->decisions[sb] = strip_plan;
+                    work->leaf_count = 0u;
+                    error = svt_av2_partition_traverse_sb_plan(&work->geometry, sb,
+                        work->output->decisions, work->output->decision_count, collect_leaf, work);
+                    if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+                    if (work->leaf_count && work->leaf_count <= INTER_FINE_MAX_LEAVES) {
+                        memset(work->mvs, 0, work->leaf_count * sizeof(*work->mvs));
+                        memset(work->best_ids, 3, work->leaf_count);
+                        work->inter_skip_mask = (1u << work->leaf_count) - 1u;
+                        RdBasicChoice strips = best;
+                        error = replay_sb_choice(work, sb, strip_plan, &strips);
+                        if (error != SVT_AV2_ERROR_NONE && error != SVT_AV2_ERROR_INVALID_STATE) {
+                            region_copy(work, 1);
+                            return error;
+                        }
+                        if (error == SVT_AV2_ERROR_NONE && strips.distortion == best.distortion &&
+                            strips.rate < best.rate) {
+                            best = strips;
+                            static_plan = strip_plan;
+                            ++work->camera_edge_rect_wins;
+                        }
+                    }
+                    if (!static_plan) {
+                        work->output->decisions[sb] = 0u;
+                        work->leaf_count = original_count;
+                        work->inter_skip_mask = original_skip;
+                        memcpy(work->leaves, original_leaves, original_count * sizeof(*original_leaves));
+                        error = replay_sb_choice(work, sb, 0u, &best);
+                        if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+                    }
+                }
+                ++work->stats.candidate_count;
+                work->static_global_wins += (uint32_t)work->static_global;
+                if (work->config->candidate_hook)
+                    work->config->candidate_hook(work->config->candidate_hook_user, sb, best.id,
+                        best.distortion, best.rate, best.cost, 0);
+                return commit_sb(work, sb, static_plan, &best, partial);
+            }
+            region_copy(work, 1);
+            work->static_global = 0;
+            work->inter_skip_mask = 0u;
+        }
+    }
     uint64_t best_cost = UINT64_MAX, best_d = 0u, best_r = 0u, best_hash = 0u;
     uint64_t best_id = UINT64_MAX; uint16_t best_decision = 0u;
     RdTreeSeed finalists[10], reserved[2], before_thin[2], thin64[2], rect32_seed, half_rect_seed, rect16_seed;
@@ -6108,8 +7784,12 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
         best_cost = best.cost; best_d = best.distortion; best_r = best.rate;
         best_hash = best.hash; best_id = best.id;
     }
-    const uint32_t tree_count = screen ? 0u : !partial && work->config->partition_selection ? 2u : 1u;
-    for (uint32_t decision = 0u; decision < tree_count; ++decision) {
+    const int bottom_rect = partial && work->region[0].w == 64u && work->camera_edge_rect;
+    const uint32_t tree_count = screen ? 0u :
+        ((!partial && work->config->partition_selection) || bottom_rect) ? 2u : 1u;
+    for (uint32_t index = 0u; index < tree_count; ++index) {
+        const uint32_t decision = bottom_rect && index ?
+            (work->camera_edge_rect == 2 ? SVT_AV2_BOTTOM_STRIP_PLAN : SVT_AV2_BOTTOM_RECT_PLAN) : index;
         error = geometry_for_sb(work, sb, (uint16_t)decision);
         if (error != SVT_AV2_ERROR_NONE) break;
         const int pruned = decision != 0u && work->config->rd_mode >= 2u;
@@ -6205,9 +7885,14 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
                 memcpy(work->best_ids, work->ids, work->leaf_count);
             }
         }
+        if ((decision == SVT_AV2_BOTTOM_RECT_PLAN || decision == SVT_AV2_BOTTOM_STRIP_PLAN) &&
+            (error == SVT_AV2_ERROR_INVALID_STATE || error == SVT_AV2_ERROR_UNSUPPORTED))
+            error = SVT_AV2_ERROR_NONE;
         if (error != SVT_AV2_ERROR_NONE) break;
     }
     region_copy(work, 1);
+    work->camera_edge_rect_wins +=
+        best_decision == SVT_AV2_BOTTOM_RECT_PLAN || best_decision == SVT_AV2_BOTTOM_STRIP_PLAN;
     if (error != SVT_AV2_ERROR_NONE || best_id == UINT64_MAX)
         return error != SVT_AV2_ERROR_NONE ? error : SVT_AV2_ERROR_INVALID_STATE;
     error = geometry_for_sb(work, sb, best_decision);
@@ -6619,12 +8304,22 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
         error=refine_root_motion_rect(work,sb,&best_decision,&tool_best);
         if (error) return error;
     }
-    if (work->late_inter_skip && (!partial || (work->edge_inter && work->leaf_count <= INTER_FINE_MAX_LEAVES))) {
+    if (work->late_inter_skip && work->leaf_count <= INTER_FINE_MAX_LEAVES &&
+        (!partial || work->edge_inter)) {
         error = refine_inter_skip(work, sb, best_decision, &tool_best);
         if (error != SVT_AV2_ERROR_NONE) return error;
     }
-    if (!partial && work->config->frame_header.compound_average == 2u && work->search_near_compound >= 3) {
-        error = refine_compound_leaves(work,sb,best_decision,&tool_best);
+    if (!partial && work->mvp_tree_rd && !work->mvp_tree_pair && work->leaf_count <= INTER_FINE_MAX_LEAVES) {
+        error = refine_mvp_trees(work, sb, &best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    const char* edge_warp = partial && work->camera_edge_rect ?
+        getenv("SVT_AV2_INTER_CAMERA_EDGE_WARP") : NULL;
+    const int clipped_warp = edge_warp && !strcmp(edge_warp, "1") &&
+        work->config->frame_header.global_motion[1].zoom;
+    if ((!partial || clipped_warp) && work->config->frame_header.compound_average == 2u &&
+        work->search_near_compound >= 3) {
+        error = refine_compound_leaves(work,sb,best_decision,&tool_best,partial);
         if (error) return error;
     } else if (!partial && work->config->frame_header.compound_average == 2u) {
         uint32_t mask = 0, near_mask = 0, new_mask = 0;
@@ -6633,10 +8328,14 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
             SvtAv2BlockView blocks[3];
             if (plane_blocks(work,i,blocks) != SVT_AV2_ERROR_NONE) return SVT_AV2_ERROR_INVALID_STATE;
             uint64_t single[3] = {0}, mixed[3] = {0};
-            SvtAv2TileBlockMode mode = {1u,0,0,2u, 0, 0};
+            SvtAv2TileBlockMode mode = global_compound_mode(work, &work->leaves[i]);
             error = predict_with_motion(work,i,3u,blocks,single,1,NULL,work->prediction);
-            if (!error) error = predict_with_motion(work,i,3u,blocks,mixed,1,&mode,work->prediction);
             if (error) return error;
+            if (mode.global_motion && (blocks[1].w < 8u || blocks[1].h < 8u)) mixed[0] = UINT64_MAX;
+            else {
+                error = predict_with_motion(work,i,3u,blocks,mixed,1,&mode,work->prediction);
+                if (error) return error;
+            }
             if (work->search_near_compound && near_compound_mode(work,i,&mode) &&
                 (mode.mv_x || mode.mv_y || mode.second_x || mode.second_y)) {
                 uint64_t moving[3] = {0};
@@ -6687,10 +8386,76 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
             else work->new_compound_mask = work->near_compound_mask = work->compound_mask = 0;
         }
     }
+    if (!partial && work->mvp_tree_pair && work->leaf_count <= INTER_FINE_MAX_LEAVES) {
+        error = refine_mvp_trees(work, sb, &best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
     if (work->config->frame_header.inter_intra_search &&
         (!partial || work->config->frame_header.inter_intra_search == 2u)) {
         error = refine_video_intra(work,sb,best_decision,&tool_best);
         if (error) return error;
+    }
+    if (!partial && work->interpolation_rd) {
+        error = refine_interpolation(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->config->inter_idtx) {
+        error = refine_inter_idtx(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->skip_mode_rd) {
+        error = refine_skip_mode(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->drl_search) {
+        error = refine_inter_drl(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->config->same_ref_search) {
+        error = refine_same_ref_compound(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->reference && work->config->frame_header.flex_mv_precision == 2u &&
+        work->config->frame_header.mv_half == 2u) {
+        error = refine_inter_precision(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->config->frame_header.video_cwp > 1u &&
+        work->config->frame_header.compound_average == 2u && !work->config->frame_header.skip_mode) {
+        error = refine_inter_cwp(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && (work->config->frame_header.video_masked_compound > 1u || work->config->inter_wedge) &&
+        work->config->frame_header.compound_average == 2u) {
+        error = refine_inter_mask(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    if (!partial && work->reference && work->config->frame_header.video_interintra > 1u) {
+        error = refine_interintra(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+    }
+    const char* single_edge_warp = partial && work->camera_edge_rect && work->camera_root_rd ?
+        getenv("SVT_AV2_INTER_CAMERA_EDGE_SINGLE_WARP") : NULL;
+    const int near_camera_edge = work->config->motion_distance[0] &&
+        work->config->motion_distance[0] <= 4u;
+    if (single_edge_warp && (!strcmp(single_edge_warp, "1") ||
+        (near_camera_edge && !strcmp(single_edge_warp, "tail")))) {
+        /* Keep the crop partition and price only eligible inter leaves with
+         * the ordinary single-reference warp filter. */
+        for (unsigned leaf = 0; leaf < work->leaf_count && leaf < 32u; ++leaf) {
+            if (work->best_ids[leaf] != 3u || work->leaves[leaf].w < 16u || work->leaves[leaf].h < 16u)
+                continue;
+            const uint32_t bit = 1u << leaf;
+            work->clipped_global_mask |= bit;
+            RdBasicChoice trial = tool_best;
+            error = replay_sb_choice(work, sb, best_decision, &trial);
+            if (error == SVT_AV2_ERROR_NONE && trial.cost < tool_best.cost) tool_best = trial;
+            else {
+                work->clipped_global_mask &= ~bit;
+                if (error != SVT_AV2_ERROR_NONE && error != SVT_AV2_ERROR_INVALID_STATE) return error;
+            }
+        }
+        region_copy(work, 1);
     }
     SVT_AV2_IP_START(profile_replay);
     best_cost=tool_best.cost; best_d=tool_best.distortion; best_r=tool_best.rate;
@@ -6756,35 +8521,56 @@ static SvtAv2Error encode_sb(RdWork* work, size_t sb) {
         best_cost = tool_best.cost; best_d = tool_best.distortion; best_r = tool_best.rate;
         best_hash = tool_best.hash; best_id = tool_best.id;
     }
-    SVT_AV2_IP_START(profile_commit);
-    ++work->stats.replay_checks;
-    error = append_winner(work);
-    if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
-    if (RD_RATE(work, sb, best_decision, work->blocks, work->leaf_count * 3u,
-        work->reference == NULL ? NULL : work->modes, work->reference == NULL ? 0u : work->leaf_count, 1, &rate) != 0 || rate != best_r) {
-        region_copy(work, 1); return SVT_AV2_ERROR_INVALID_STATE;
+    if (!partial && work->reference && work->config->frame_header.video_inter_ist > 1u) {
+        error = refine_inter_ist(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+        rate = best_r = tool_best.rate;
+        best_cost = tool_best.cost; best_d = tool_best.distortion;
+        best_hash = tool_best.hash; best_id = tool_best.id;
     }
-    work->rect32_wins += svt_av2_partition_is_mixed_rect32(best_decision) != 0;
-    work->rect16_wins += svt_av2_partition_is_rect16(best_decision) != 0;
-    work->half_rect_wins += svt_av2_partition_is_half_rect(best_decision) != 0;
-    if (work->smooth_grid) {
-        const size_t cols = work->geometry.visible_width / 4u;
-        for (uint32_t i = 0u; i < work->leaf_count; ++i) {
-            const SvtAv2BlockView* b = work->leaves + i;
-            const uint32_t smooth = rd_smooth_mode(work->ids[i]) | (rd_smooth_mode(work->uv_ids[i]) << 1u);
-            for (uint32_t y = b->y / 4u; y < (b->y + b->h) / 4u; ++y)
-                memset(work->smooth_grid + y * cols + b->x / 4u, (int)smooth, b->w / 4u);
-        }
+    if (!partial && work->reference && work->config->frame_header.video_cctx > 1u) {
+        error = refine_inter_cctx(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) return error;
+        rate = best_r = tool_best.rate;
+        best_cost = tool_best.cost; best_d = tool_best.distortion;
+        best_hash = tool_best.hash; best_id = tool_best.id;
     }
-    if (work->fine_trace && !partial && work->leaf_count > 4u) trace_fine_winner(work);
-    work->stats.distortion += best_d; work->stats.rate_q12 += best_r; work->stats.cost += best_cost;
-    if (work->config->candidate_hook != NULL)
-        work->config->candidate_hook(work->config->candidate_hook_user, sb, best_id,
-            best_d, best_r, best_cost, 1);
-    if (best_id >> 32u) work->stats.winner_hash = hash_word(work->stats.winner_hash, (uint32_t)(best_id >> 32u));
-    work->stats.winner_hash = hash_word(hash_word(work->stats.winner_hash, (uint32_t)best_id), (uint32_t)best_hash);
-    SVT_AV2_IP_ADD(work->profile->final, profile_commit);
-    return SVT_AV2_ERROR_NONE;
+    if (!partial && work->reference && work->config->frame_header.video_bawp > 1u) {
+        error = refine_inter_bawp(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+        best_r = tool_best.rate; best_cost = tool_best.cost;
+        best_d = tool_best.distortion; best_hash = tool_best.hash;
+    }
+    if (!partial && work->reference && work->config->inter_tx_partitions &&
+        !work->config->frame_header.use_tcq && !work->config->frame_header.allow_parity_hiding) {
+        error = refine_inter_tx_partition(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+        best_r = tool_best.rate; best_cost = tool_best.cost;
+        best_d = tool_best.distortion; best_hash = tool_best.hash;
+    }
+    if (!partial && work->reference && (work->config->inter_rect_tx || work->config->inter_square_tx)) {
+        error = refine_inter_primary_tx(work, sb, best_decision, &tool_best);
+        if (error != SVT_AV2_ERROR_NONE) { region_copy(work, 1); return error; }
+        best_r = tool_best.rate; best_cost = tool_best.cost;
+        best_d = tool_best.distortion; best_hash = tool_best.hash;
+    }
+    const RdBasicChoice best = {best_cost, best_d, best_r, best_hash, best_id};
+    return commit_sb(work, sb, best_decision, &best, partial);
+}
+
+static int rd_limit(const char* name, int minimum, int maximum, int fallback) {
+    const char* setting = getenv(name);
+    if (!setting || !*setting) return fallback;
+    char* end;
+    const long value = strtol(setting, &end, 10);
+    return *end == '\0' && value >= minimum && value <= maximum ? (int)value : fallback;
+}
+
+int32_t svt_av2_rd_temporal_qdelta(uint16_t lambda_weight) {
+    /* A four-index delta scales the Q step toward the square root of the
+     * Q8 lambda weight. Regions used by later pictures get finer quantizers. */
+    const int32_t delta = (int32_t)lround(3.0 * log2(lambda_weight / 256.0));
+    return SVT_AV2_MAX(-3, SVT_AV2_MIN(3, delta));
 }
 
 SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
@@ -6847,7 +8633,9 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
         (config->frame_header.sharp_filter != (config->motion_optimization >= 4u ? 1u : 0u)) ||
         (config->frame_header.mv_half && (reference == NULL || config->rd_mode != 2u ||
             config->partition_selection > 1u)) ||
-        config->inter_skip_search > 1u || (config->inter_skip_search &&
+        config->inter_skip_search > 1u || config->inter_skip_late > 1u ||
+        (config->inter_skip_search && config->inter_skip_late) ||
+        ((config->inter_skip_search || config->inter_skip_late) &&
             (reference == NULL || config->rd_mode != 2u || config->partition_selection > 1u ||
              config->coeff_optimization)) ||
         config->inter_fine > 1u || (config->inter_fine &&
@@ -6919,15 +8707,102 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
         compound_mv && !strcmp(compound_mv,"block-rd") ? 3 :
         compound_mv && !strcmp(compound_mv,"search") ? 2 :
         compound_mv && !strcmp(compound_mv,"near");
+    work->compound_seeds = (uint32_t)rd_limit("SVT_AV2_COMPOUND_MV_SEEDS", 2, 4, 4);
+    work->compound_joint_step = rd_limit("SVT_AV2_COMPOUND_MV_JOINT_STEP", 2, 32, 8);
+    work->compound_single_step = rd_limit("SVT_AV2_COMPOUND_MV_SINGLE_STEP", 8, 128, 64);
     work->source = source; work->recon = recon; work->reference = ref; work->secondary = second;
     work->config = config; work->scratch = scratch; work->output = output;
+    const char* interpolation = getenv("SVT_AV2_VIDEO_INTERPOLATION");
+    work->interpolation_rd = header->switchable_filter && (config->inter_smooth_search ||
+        (interpolation && !strcmp(interpolation, "switchable")));
+    const char* drl = getenv("SVT_AV2_INTER_DRL");
+    const char* drl_index = getenv("SVT_AV2_INTER_DRL_INDEX");
+    work->drl_candidate_index = drl_index && !strcmp(drl_index, "all") ? 0u :
+        (uint32_t)rd_limit("SVT_AV2_INTER_DRL_INDEX", 1, 3, 1);
+    if (ref && header->mv_half == 2u && drl) {
+        if (!strcmp(drl, "same-mv")) work->drl_search = RD_DRL_SAME_MV;
+        else if (!strcmp(drl, "near")) work->drl_search = RD_DRL_NEAR;
+        else if (!strcmp(drl, "both")) work->drl_search = RD_DRL_SAME_MV | RD_DRL_NEAR;
+        else if (!strcmp(drl, "terminal-all") && !second && !header->temporal_mvp &&
+            !header->global_motion[0].zoom && header->paired_role == SVT_AV2_HIDDEN_ANCHOR &&
+            config->motion_distance[0] == 2u) {
+            work->drl_terminal = 1;
+            work->drl_search = RD_DRL_SAME_MV | RD_DRL_NEAR;
+            work->drl_candidate_index = 0u;
+        }
+    }
+    const char* skip_mode = getenv("SVT_AV2_VIDEO_SKIP_MODE");
+    if (header->skip_mode && skip_mode) {
+        const char* mode = !strncmp(skip_mode, "pair-", 5u) ? skip_mode + 5u : skip_mode;
+        if (!strcmp(mode, "zero")) work->skip_mode_rd = SKIP_RD_ZERO;
+        else if (!strcmp(mode, "force-zero")) work->skip_mode_rd = SKIP_RD_FORCE_ZERO;
+        else if (!strcmp(mode, "residual")) work->skip_mode_rd = SKIP_RD_RESIDUAL;
+        else if (!strcmp(mode, "rd")) work->skip_mode_rd = SKIP_RD_BOTH;
+        else if (!strcmp(mode, "moving")) work->skip_mode_rd = SKIP_RD_MOVING;
+    }
     const char* ist_search = getenv("SVT_AV2_IST_SEARCH");
     work->ist_all_leaves = ist_search && !strcmp(ist_search, "full");
     const char* edge = getenv("SVT_AV2_EDGE_INTER");
     work->edge_inter = edge && !strcmp(edge, "1");
+    work->edge_max_leaves = work->edge_inter ?
+        (uint32_t)rd_limit("SVT_AV2_EDGE_INTER_MAX_LEAVES", 4, 64, 0) : 0u;
+    work->near_limit = (uint32_t)rd_limit("SVT_AV2_INTER_NEAR_LIMIT", 1, INTER_FINE_MAX_LEAVES, 2);
+    if (ref && header->mv_half == 2u && header->compound_average != 1u &&
+        !header->flex_mv_precision && !header->video_amvd)
+        work->static_sb_sad = (uint32_t)rd_limit("SVT_AV2_INTER_STATIC_SAD", 1, 4, 0);
+    work->static_skip_mode = work->static_sb_sad && second && header->skip_mode &&
+        header->compound_average == 2u && rd_limit("SVT_AV2_INTER_STATIC_SKIP_MODE", 0, 1, 0);
+    const char* camera_root_rd = getenv("SVT_AV2_INTER_CAMERA_ROOT_RD");
+    if (ref && !second && config->inter_near && header->global_motion[0].zoom && camera_root_rd &&
+        (header->paired_role == SVT_AV2_HIDDEN_ANCHOR || (!header->paired_role && config->camera_pyramid))) {
+        if (!strcmp(camera_root_rd, "1")) work->camera_root_rd = 1;
+        else if (!strcmp(camera_root_rd, "static-near")) work->camera_root_rd = 2;
+        else if (!strcmp(camera_root_rd, "static")) work->camera_root_rd = 3;
+    }
+    const char* camera_edge_rect = getenv("SVT_AV2_INTER_CAMERA_EDGE_RECT");
+    const int group_strips = camera_edge_rect && !strcmp(camera_edge_rect, "group");
+    const int strips = group_strips || (camera_edge_rect && !strcmp(camera_edge_rect, "strip"));
+    const int camera_pair = second && header->global_motion[0].zoom * header->global_motion[1].zoom < 0;
+    work->camera_pair_tree = camera_pair && header->compound_average == 2u &&
+        header->ref_distance[0] == header->ref_distance[1] && header->ref_distance[0] <= 4u &&
+        rd_limit("SVT_AV2_INTER_CAMERA_PAIR_TREE", 0, 1, 0);
+    const int bottom_full = rd_limit("SVT_AV2_INTER_CAMERA_BOTTOM_FULL", 0, 4, 0);
+    const int bottom_pair = camera_pair && header->compound_average == 2u &&
+        header->ref_distance[0] == header->ref_distance[1] &&
+        header->ref_distance[0] && header->ref_distance[0] <= 2u &&
+        (!header->refresh_mask || bottom_full == 2 || bottom_full == 4);
+    const int bottom_tail = bottom_full >= 3 && ref && !second && header->global_motion[0].zoom &&
+        config->motion_distance[0] && config->motion_distance[0] <= 8u;
+    const int bottom_supported = config->camera_pyramid && header->mv_half == 2u &&
+        source->chroma_format == SVT_AV2_CHROMA_420 && !header->deblock_y &&
+        !header->enable_intra_edge_filter && !header->enable_ref_frame_mvs &&
+        !header->enable_refmvbank && !config->sb_qindex && !work->detail_rd;
+    if (bottom_supported && bottom_full && (bottom_pair || bottom_tail))
+        work->camera_bottom_full = CAMERA_BOTTOM_WARP;
+    else if (bottom_supported && second && header->skip_mode && !header->refresh_mask &&
+        header->compound_average == 2u && header->ref_distance[0] == header->ref_distance[1] &&
+        header->ref_distance[0] && header->ref_distance[0] <= 2u &&
+        !header->global_motion[0].zoom && !header->global_motion[1].zoom &&
+        rd_limit("SVT_AV2_INTER_CAMERA_BOTTOM_NEAR", 0, 1, 0))
+        work->camera_bottom_full = CAMERA_BOTTOM_NEAR_PAIR;
+    work->camera_edge_rect = ref && work->edge_inter &&
+        (camera_pair || (group_strips && config->camera_pyramid)) &&
+        (strips || (camera_edge_rect && !strcmp(camera_edge_rect, "1")));
+    if (work->camera_edge_rect && strips)
+        work->camera_edge_rect = 2;
+    const long strips_scope = rd_limit("SVT_AV2_INTER_STATIC_EDGE_STRIPS", 0, 2, 0);
+    work->static_edge_strips = ref && work->edge_inter &&
+        (strips_scope == 2 || (strips_scope == 1 && work->camera_edge_rect == 2));
+    const char* mvp_tree = getenv("SVT_AV2_INTER_MVP_TREE");
+    if (config->inter_near && header->compound_average != 1u && mvp_tree) {
+        work->mvp_tree_pair = !strcmp(mvp_tree, "mvp-pair");
+        work->mvp_tree_rd = work->mvp_tree_pair || !strcmp(mvp_tree, "mvp-skip") ? 2u : !strcmp(mvp_tree, "mvp");
+    }
     const char* inter_search = getenv("SVT_AV2_INTER_SEARCH");
     const int priced_mixed = inter_search && !strcmp(inter_search, "hme-cost-mixed");
     work->coarse_long_hme = inter_search && !strcmp(inter_search, "hme-cost-long");
+    work->long_hme_min_sad = work->coarse_long_hme ?
+        (uint32_t)rd_limit("SVT_AV2_HME_LONG_SAD", 0, 4, 2) : 2u;
     const int priced_hme = work->coarse_long_hme || priced_mixed || (inter_search && !strcmp(inter_search, "hme-cost"));
     work->me_mv_weight=priced_hme ? 1u<<(source->bit_depth-8u) : 0u;
     work->mixed_inter_fine = priced_mixed || (inter_search && !strcmp(inter_search,"mixed"));
@@ -6938,8 +8813,14 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
     const char* fine = getenv("SVT_AV2_INTER_FINE_FULL");
     work->local_motion_splits = fine && !strcmp(fine, "local");
     work->full_inter_fine = fine && !strcmp(fine, "subsets") ? 2 : work->local_motion_splits || (fine && !strcmp(fine, "1"));
+    work->fine_passes = (uint32_t)rd_limit("SVT_AV2_INTER_FINE_PASSES", 1, 4, work->full_inter_fine ? 4 : 2);
+    work->fine_min_size = (uint32_t)rd_limit("SVT_AV2_INTER_FINE_MIN_SIZE", 8, 16, 8);
     const char* late_skip = getenv("SVT_AV2_FINAL_SKIP");
-    work->late_inter_skip = ref && config->inter_tail && late_skip && !strcmp(late_skip, "1");
+    if (config->inter_skip_late) work->late_inter_skip = 2;
+    else if (ref && late_skip) {
+        if (config->inter_tail && !strcmp(late_skip, "1")) work->late_inter_skip = 1;
+        else if (!strcmp(late_skip, "all")) work->late_inter_skip = 2;
+    }
     const char* trellis = getenv("SVT_AV2_QM_TRELLIS");
     work->qm_trellis = trellis && !strcmp(trellis,"luma");
     const char* detail = getenv("SVT_AV2_DETAIL_RD");
@@ -6958,6 +8839,7 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
     if (work->video_rect && !strcmp(video_rect, "dual-motion")) work->video_rect = 4u;
     if (work->video_rect && !strcmp(video_rect, "mixed-motion")) work->video_rect = 5u;
     if (work->video_rect && !strcmp(video_rect, "root-motion")) work->video_rect = 6u;
+    work->rect_min_size = (uint32_t)rd_limit("SVT_AV2_VIDEO_RECT_MIN_SIZE", 8, 32, 0);
     const char* rect32 = getenv("SVT_AV2_STILL_RECT_RD");
     const char* rect_rdoq = getenv("SVT_AV2_RECT_RDOQ");
     work->rect_rdoq = rect_rdoq && !strcmp(rect_rdoq, "1");
@@ -7054,6 +8936,8 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
         work->tail = (RdInterTail*)calloc(1u, sizeof(*work->tail));
         const char* zero = getenv("SVT_AV2_SPARSE_PLANES");
         if (work->tail) {
+            work->tail->max_priced_levels = (uint32_t)rd_limit("SVT_AV2_VIDEO_RDOQ_LEVELS", 8, 128, 64);
+            work->tail->trim_lambda_percent = (uint32_t)rd_limit("SVT_AV2_INTER_TAIL_LAMBDA_SCALE", 10, 150, 25);
             work->tail->try_levels = zero && !strcmp(zero, "trained-levels") ? 4 :
                 zero && !strcmp(zero, "video-levels") ? 3 :
                 zero && !strcmp(zero, "rect-levels") ? 2 : zero && !strcmp(zero, "levels");
@@ -7073,9 +8957,8 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
         if (output->decision_capacity < count) error = SVT_AV2_ERROR_INVALID_PARAMETER;
         else { output->decision_count = count; memset(output->decisions, 0, count * sizeof(*output->decisions)); }
     }
-    if (error == SVT_AV2_ERROR_NONE && svt_av2_tile_rate_create(header, &work->rate) != 0) {
+    if (error == SVT_AV2_ERROR_NONE && svt_av2_tile_rate_create(header, &work->rate) != 0)
         error = SVT_AV2_ERROR_INVALID_STATE;
-    }
     if (error == SVT_AV2_ERROR_NONE && header->enable_intra_edge_filter) {
         work->smooth_grid = (uint8_t*)calloc((size_t)(source->visible_width / 4u) *
             (source->visible_height / 4u), sizeof(*work->smooth_grid));
@@ -7099,7 +8982,10 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
     const char* aq_mode=getenv("SVT_AV2_STILL_AQ");
     const int octile=config->sb_qindex && aq_mode && !strcmp(aq_mode,"octile");
     const int contour=config->sb_qindex && aq_mode && !strcmp(aq_mode,"contour");
-    if (error == SVT_AV2_ERROR_NONE && ((config->sb_qindex && !octile && !contour) || (ssim &&
+    const char* video_aq = getenv("SVT_AV2_VIDEO_AQ");
+    const int temporal_aq = ref && config->sb_qindex && config->sb_lambda_weights &&
+        video_aq && !strcmp(video_aq, "temporal");
+    if (error == SVT_AV2_ERROR_NONE && ((config->sb_qindex && !octile && !contour && !temporal_aq) || (ssim &&
         (!strcmp(ssim, "all") || !strcmp(ssim, header->inter_frame ? "p" : "key"))))) {
         ssim_scales = (double*)malloc(output->decision_count * sizeof(*ssim_scales));
         if (!ssim_scales) error = SVT_AV2_ERROR_OUT_OF_MEMORY;
@@ -7135,7 +9021,9 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
                 /* Allocate extra precision to smooth areas, using actual AV2
                  * quantizer steps. The map keeps deltas representable at edges. */
                 int delta;
-                if (contour)
+                if (temporal_aq)
+                    delta = svt_av2_rd_temporal_qdelta(config->sb_lambda_weights[sb]);
+                else if (contour)
                     delta=contour_q_delta(source,64u*(uint32_t)(sb%work->geometry.sb_cols),
                         64u*(uint32_t)(sb/work->geometry.sb_cols));
                 else if (octile)
@@ -7152,7 +9040,8 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
                 config->sb_qindex[sb]=(uint16_t)q;
                 quant->base_q_idx=local.frame_header.base_q_idx=(uint32_t)q;
                 const double ratio=(double)svt_av2_quant_qlookup(q)/svt_av2_quant_qlookup((int)header->base_q_idx);
-                work->stats.lambda_q8=(uint64_t)(frame_lambda*ratio*ratio+0.5);
+                /* The temporal weight below already prices future distortion. */
+                work->stats.lambda_q8=temporal_aq ? frame_lambda : (uint64_t)(frame_lambda*ratio*ratio+0.5);
             } else if (ssim_scales)
                 work->stats.lambda_q8 = (uint64_t)((double)frame_lambda * ssim_scales[sb] + 0.5);
             else work->stats.lambda_q8=frame_lambda;
@@ -7170,6 +9059,10 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
             if (error != SVT_AV2_ERROR_NONE) {
                 if (work->fine_trace) fprintf(stderr, "rd_failed hint=%u sb=%zu err=%d\n", header->order_hint, sb, (int)error);
                 break;
+            }
+            if (quant && ref && header->deblock_y) {
+                /* A skipped whole SB inherits the previous tile Q index. */
+                config->sb_qindex[sb] = (uint16_t)svt_av2_tile_rate_current_qindex(work->rate);
             }
         }
     if (quant) {quant->base_q_idx=header->base_q_idx;work->config=config;}
@@ -7296,6 +9189,92 @@ SvtAv2Error svt_av2_rd_frame_encode(const SvtAv2FrameBuffer* source,
             (unsigned long long)t->zero_tbs, (unsigned long long)t->rate_saved_q12);
     }
     free(work->tail);
+    if (error == SVT_AV2_ERROR_NONE && header->switchable_filter)
+        fprintf(stderr, "INTERP_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->interpolation_trials, work->interpolation_wins);
+    if (error == SVT_AV2_ERROR_NONE && config->inter_idtx)
+        fprintf(stderr, "IDTX_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->idtx_trials, work->idtx_wins);
+    if (error == SVT_AV2_ERROR_NONE && header->tx_part_select)
+        fprintf(stderr, "TX_PART_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->tx_partition_trials, work->tx_partition_wins);
+    if (error == SVT_AV2_ERROR_NONE && config->inter_rect_tx)
+        fprintf(stderr, "RECT_TX_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->rect_tx_trials, work->rect_tx_wins);
+    if (error == SVT_AV2_ERROR_NONE && config->inter_square_tx)
+        fprintf(stderr, "SQUARE_TX_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->square_tx_trials, work->square_tx_wins);
+    if (error == SVT_AV2_ERROR_NONE && config->same_ref_search)
+        fprintf(stderr, "SAME_REF_RD hint=%u trials=%u wins=%u drl_fallbacks=%u\n",
+            header->order_hint, work->same_ref_trials, work->same_ref_wins, work->same_ref_drl_fallbacks);
+    if (error == SVT_AV2_ERROR_NONE && work->drl_search)
+        fprintf(stderr, "DRL_RD hint=%u trials=%u wins=%u index=%u\n",
+            header->order_hint, work->drl_trials, work->drl_wins, work->drl_candidate_index);
+    if (error == SVT_AV2_ERROR_NONE && work->drl_search && !work->drl_candidate_index) {
+        uint32_t selected[4] = {0u};
+        for (size_t i = 0u; i < output->mode_count; ++i)
+            ++selected[output->modes[i].drl_index];
+        fprintf(stderr, "DRL_SELECTED hint=%u counts=%u,%u,%u\n",
+            header->order_hint, selected[1], selected[2], selected[3]);
+    }
+    if (error == SVT_AV2_ERROR_NONE && header->use_tcq)
+        fprintf(stderr, "TCQ_RD hint=%u search=%u\n", header->order_hint, config->tcq_search);
+    if (error == SVT_AV2_ERROR_NONE && ref && header->flex_mv_precision == 2u && header->mv_half == 2u)
+        fprintf(stderr, "PB_MV_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->integer_mv_trials, work->integer_mv_wins);
+    if (error == SVT_AV2_ERROR_NONE && header->video_cwp > 1u && header->compound_average == 2u)
+        fprintf(stderr, "CWP_RD hint=%u trials=%u wins=%u\n", header->order_hint, work->cwp_trials, work->cwp_wins);
+    if (error == SVT_AV2_ERROR_NONE && header->video_masked_compound > 1u && header->compound_average == 2u)
+        fprintf(stderr, "DIFFWTD_RD hint=%u trials=%u wins=%u\n", header->order_hint, work->diff_trials, work->diff_wins);
+    if (error == SVT_AV2_ERROR_NONE && config->inter_wedge)
+        fprintf(stderr, "WEDGE_RD hint=%u trials=%u wins=%u\n", header->order_hint, work->wedge_trials, work->wedge_wins);
+    if (error == SVT_AV2_ERROR_NONE && ref && header->video_interintra > 1u)
+        fprintf(stderr, "INTERINTRA_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->interintra_trials, work->interintra_wins);
+    if (error == SVT_AV2_ERROR_NONE && ref && header->video_bawp)
+        fprintf(stderr, "BAWP_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->bawp_trials, work->bawp_wins);
+    if (error == SVT_AV2_ERROR_NONE && work->late_inter_skip == 2)
+        fprintf(stderr, "FINAL_SKIP_RD hint=%u trials=%llu wins=%llu\n", header->order_hint,
+            (unsigned long long)work->stats.inter_skip_trials, (unsigned long long)work->stats.inter_skip_accepts);
+    if (error == SVT_AV2_ERROR_NONE && ref && header->video_inter_ist > 1u)
+        fprintf(stderr, "INTER_IST_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->inter_ist_trials, work->inter_ist_wins);
+    if (error == SVT_AV2_ERROR_NONE && ref && header->video_cctx > 1u)
+        fprintf(stderr, "CCTX_RD hint=%u trials=%u wins=%u\n", header->order_hint, work->cctx_trials, work->cctx_wins);
+    if (error == SVT_AV2_ERROR_NONE && header->allow_parity_hiding) {
+        uint32_t hidden = 0u;
+        for (size_t i = 0u; i < output->block_count; ++i) {
+            const SvtAv2TileCoeffBlock* b = &output->blocks[i];
+            if (b->plane || b->tx_type == SVT_AV2_TX_IDTX) continue;
+            SvtAv2TxSize size;
+            if (svt_av2_coeff_tx_size_from_dims(b->width, b->height, &size) != SVT_AV2_COEFF_OK) continue;
+            const uint16_t* scan = svt_av2_coeff_scan_for_type(size, b->tx_type);
+            const uint32_t eob = svt_av2_coeff_find_eob(b->qcoeff, scan, svt_av2_coeff_coeff_count(size));
+            hidden += eob > 4u && svt_av2_coeff_hidden_parity(b->qcoeff, scan, eob) >= 0;
+        }
+        fprintf(stderr, "PARITY_RD hint=%u blocks=%u\n", header->order_hint, hidden);
+    }
+    if (error == SVT_AV2_ERROR_NONE && header->skip_mode)
+        fprintf(stderr, "SKIP_MODE_RD hint=%u trials=%u wins=%u\n",
+            header->order_hint, work->skip_mode_trials, work->skip_mode_wins);
+    if (error == SVT_AV2_ERROR_NONE && work->mvp_tree_rd)
+        fprintf(stderr, "MVP_TREE_RD hint=%u trials=%u normal64=%u zero64=%u normal32=%u zero32=%u compound=%u skipmode=%u\n",
+            header->order_hint, work->mvp_tree_trials,
+            work->mvp_tree_wins[0][0], work->mvp_tree_wins[0][1],
+            work->mvp_tree_wins[1][0], work->mvp_tree_wins[1][1],
+            work->mvp_tree_pair_wins, work->mvp_tree_skip_mode_wins);
+    if (error == SVT_AV2_ERROR_NONE && header->global_motion[0].zoom && getenv("SVT_AV2_ANCHOR_TRACE"))
+        fprintf(stderr, "global_zoom_blocks hint=%u wins=%u\n", header->order_hint, work->static_global_wins);
+    if (error == SVT_AV2_ERROR_NONE && work->camera_bottom_full_wins && getenv("SVT_AV2_ANCHOR_TRACE"))
+        fprintf(stderr, "%s hint=%u wins=%u\n", work->camera_bottom_full == CAMERA_BOTTOM_NEAR_PAIR ?
+            "camera_bottom_near" : "camera_bottom_full", header->order_hint, work->camera_bottom_full_wins);
+    if (error == SVT_AV2_ERROR_NONE && work->camera_pair_tree_wins && getenv("SVT_AV2_ANCHOR_TRACE"))
+        fprintf(stderr, "camera_pair_tree hint=%u wins=%u\n", header->order_hint, work->camera_pair_tree_wins);
+    if (error == SVT_AV2_ERROR_NONE && work->camera_rd_wins && getenv("SVT_AV2_ANCHOR_TRACE"))
+        fprintf(stderr, "camera_rd hint=%u wins=%u\n", header->order_hint, work->camera_rd_wins);
+    if (error == SVT_AV2_ERROR_NONE && work->camera_edge_rect_wins && getenv("SVT_AV2_ANCHOR_TRACE"))
+        fprintf(stderr, "camera_edge_rect hint=%u wins=%u\n", header->order_hint, work->camera_edge_rect_wins);
 #if SVT_AV2_EXPERIMENTAL_STILL_UV_RD
     if (error == SVT_AV2_ERROR_NONE && work->still_uv_rd && getenv("SVT_AV2_STILL_UV_TRACE"))
         fprintf(stderr, "still_uv_rd trials=%llu wins=%llu implicit_wins=%llu verified=%llu final_uv=%llu/%llu/%llu/%llu\n",

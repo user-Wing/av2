@@ -21,7 +21,7 @@ add_library(svt_av2_entropy STATIC
 target_include_directories(svt_av2_entropy
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(svt_av2_entropy PUBLIC svt_av2_common)
+target_link_libraries(svt_av2_entropy PUBLIC svt_av2_common svt_av2_temporal_mvp)
 
 set_target_properties(svt_av2_entropy PROPERTIES OUTPUT_NAME "svt_av2_entropy")
 

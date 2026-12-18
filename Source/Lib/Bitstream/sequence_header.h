@@ -89,6 +89,24 @@ uint32_t svt_av2_sequence_header_min_level_for_size(uint32_t width,
 
 typedef struct SvtAv2SequenceHeaderConfig {
     uint32_t order_hint_bits;
+    uint32_t max_drl_bits_minus_one;      /* Multi-frame ordinary reference MV indices. */
+    uint32_t drl_reorder;                 /* 0=disabled, 1=constraint, 2=always. */
+    uint32_t enable_refmvbank;
+    uint32_t num_same_ref_compound;
+    uint32_t enable_bawp;
+    uint32_t enable_parity_hiding;        /* Available on frames that disable TCQ. */
+    uint32_t enable_frame_tcq;           /* Signal per-frame selection of the 8-state quantizer. */
+    uint32_t enable_flex_mvres;
+    uint32_t enable_adaptive_mvd;
+    uint32_t enable_mvd_sign_derive;
+    uint32_t enable_cwp;
+    uint32_t enable_masked_compound;
+    uint32_t enable_cctx;
+    uint32_t enable_interintra;
+    uint32_t enable_inter_ist;
+    uint32_t enable_inter_ddt;
+    uint32_t enable_short_refresh;
+    uint32_t enable_global_motion;
     uint32_t seq_header_id;              /* uvlc, < MAX_SEQ_NUM (16)        */
     uint32_t seq_profile_idc;            /* f(5), 0..31                     */
     uint32_t seq_level_idx;              /* f(5), Table A.8; <22 or 31      */
@@ -117,6 +135,8 @@ typedef struct SvtAv2SequenceHeaderConfig {
     uint32_t enable_pc_wiener; /* Single-picture luma PC-Wiener, RU256. */
     uint32_t pyramid_slots; /* Two active references selected from four physical slots. */
     uint32_t dual_ref; /* Low-delay multi-frame only: two physical DPB slots (default 0). */
+    uint32_t enable_ref_frame_mvs; /* TMVP capability for the explicit-map SB64 video path. */
+    uint32_t reduced_ref_frame_mvs_mode; /* Coded only when TMVP is enabled. */
 } SvtAv2SequenceHeaderConfig;
 
 /* Fills cfg with the frozen M1 defaults for the given frame size:

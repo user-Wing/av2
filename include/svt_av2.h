@@ -222,7 +222,8 @@ typedef enum SvtAv2Parameter {
     SVT_AV2_PARAM_CONTENT_TYPE,
     /* Experimental uint32_t parameters, stored privately (no config ABI change).
      * Both require low-delay P, pruned RD and fixed/64-32 partitions.
-     * Skip search: 0=off (default), 1=try predictor-only inter. No coefficient RD.
+     * Skip search: 0=off (default), 1=try predictor-only inter. With motion or
+     * partition refinements, the candidate is evaluated on the refined tree.
      * Refresh period: 1=every picture (default), or 2/4/8. Immediate-output P
      * at a nonmultiple of the period leaves the single reference slot intact. */
     SVT_AV2_PARAM_INTER_SKIP_SEARCH,
@@ -232,7 +233,7 @@ typedef enum SvtAv2Parameter {
      * bit-depth offset as a regular QP. Not accepted for still/all-intra. */
     SVT_AV2_PARAM_VIDEO_KEY_QP,
     /* Private uint32_t: 0=off, 1=refine 32 to 16 on eligible quarter-pel P
-     * blocks. Requires adaptive partitions and cannot combine with skip RD. */
+     * blocks. Requires adaptive partitions. */
     SVT_AV2_PARAM_INTER_FINE,
     /* Experimental private uint32_t: 0=off, 2/4/8=long-slot refresh period.
      * Slot 0 still refreshes every frame. Requires quarter-pel pruned LD P
@@ -240,8 +241,8 @@ typedef enum SvtAv2Parameter {
     SVT_AV2_PARAM_DUAL_REF_PERIOD,
     /* Private uint32_t: 0=auto (default), 1=force last, 2=force long,
      * 3=experimental block selection. Nonzero policies require DUAL_REF_PERIOD.
-     * Block mode supports inter fine under its adaptive partition requirement;
-     * explicit skip RD is unsupported. Two logical references are exposed
+     * Block mode supports inter fine under its adaptive partition requirement.
+     * Two logical references are exposed
      * only when LAST and LONG hold distinct previous pictures. */
     SVT_AV2_PARAM_DUAL_REF_POLICY,
     /* Private int32_t: 0=inherited, otherwise override QP of periodic P
@@ -254,7 +255,7 @@ typedef enum SvtAv2Parameter {
     SVT_AV2_PARAM_DUAL_REF_CADENCE,
     /* Experimental private uint32_t: 0=off (default), 1=RD inter residual
      * tail pruning. Requires quarter-pel pruned low-delay P with fixed 64
-     * or adaptive partitions, and is incompatible with explicit skip RD. */
+     * or adaptive partitions. */
     SVT_AV2_PARAM_INTER_TAIL,
     /* Experimental private uint32_t: 0=off (default), 1=inherit adaptive
      * probabilities from logical reference rank 0 in low-delay P. */

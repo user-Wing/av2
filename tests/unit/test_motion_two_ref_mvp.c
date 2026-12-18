@@ -1,4 +1,4 @@
-/* Standalone, no changes to the existing test targets. */
+/* Fixed-point projection for same-side reference distances. */
 #include "motion_two_ref_mvp.h"
 #include <stdio.h>
 
@@ -39,6 +39,10 @@ int main(void) {
     CHECK(!svt_av2_mvp_quarter_delta(-128, 2, NULL));
     CHECK(svt_av2_mvp_project_q3_range(1, 248, 8, 1, &v) && v == 1984);
     CHECK(!svt_av2_mvp_project_q3_range(1, 249, 1, 1, &v) && v == 1984);
+    CHECK(svt_av2_mvp_project_q3_range(1, 99, 24, 16, &v) && v == 149);
+    CHECK(svt_av2_mvp_project_q3_range(1, -99, 24, 16, &v) && v == -149);
+    CHECK(svt_av2_mvp_project_q3_range(1, 120, 31, 8, &v) && v == 465);
+    CHECK(!svt_av2_mvp_project_q3_range(1, 120, 32, 8, &v) && v == 465);
     CHECK(svt_av2_mvp_quarter_delta_range(1, -248, 248, &v) && v == -248);
     CHECK(!svt_av2_mvp_quarter_delta_range(1, -248, 250, &v) && v == -248);
     CHECK(!svt_av2_mvp_quarter_delta_range(1, 247, 248, &v) && v == -248);

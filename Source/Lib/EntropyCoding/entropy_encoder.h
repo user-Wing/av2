@@ -43,6 +43,8 @@ typedef enum SvtAv2EntropyStatus {
     SVT_AV2_ENTROPY_ERROR_NO_SPACE = -3
 } SvtAv2EntropyStatus;
 
+#define SVT_AV2_ENTROPY_READONLY_RATE 2u
+
 /* A CDF array passed to the encoder carries exactly N uint16_t entries, one per
  * symbol (N == nsyms): cdf[k] is the cumulative frequency of symbols 0..k scaled
  * to 32768, so cdf[0] is the boundary between symbol 0 and symbol 1. The
@@ -61,7 +63,7 @@ typedef struct SvtAv2EntropyEncoder {
     uint32_t  rng;            /* number of values in the current range */
     int32_t   cnt;            /* bits of data in the current value */
     int       error;          /* nonzero once an error occurred */
-    uint32_t  rate_only;      /* M6: shared syntax, without arithmetic output */
+    uint32_t  rate_only;      /* 0=write, 1=rate with adaptation, 2=read-only rate. */
     uint64_t  rate_q12;       /* sum of estimated -log2(CDF probability), 4096/bit */
     uint64_t  rate_symbols, rate_literal_bits;
     struct SvtAv2EntropyTrial* trial; /* Lazy CDF copy for noncommitting rate trials. */

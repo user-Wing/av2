@@ -16,6 +16,11 @@ static inline uint32_t svt_av2_ist_eob_limit(uint32_t w, uint32_t h, uint32_t pr
     return primary == 3u || (w == 8u && h == 8u) ? 20u : 32u;
 }
 
+static inline uint32_t svt_av2_inter_ist_eob_limit(uint32_t w, uint32_t h, uint32_t primary) {
+    return primary == 0u && w >= 16u && h >= 16u ?
+        svt_av2_ist_eob_limit(w, h, primary) : 0u;
+}
+
 /* IST code zero selects the identity. Otherwise each set has three kernels. */
 static inline uint32_t svt_av2_ist_type(uint32_t code) { return 1u + (code - 1u) % 3u; }
 static inline uint32_t svt_av2_ist_set(uint32_t code) { return (code - 1u) / 3u; }
